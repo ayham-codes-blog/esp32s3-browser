@@ -14,5 +14,8 @@ idf_component_register(
         esp_lcd
         esp_psram
         esp_rom
+        app_update
+        esp_partition
+        spi_flash
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)
