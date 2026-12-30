@@ -1,1 +1,38 @@
+# .github/workflows/browser.yml
+name: browser
 
+on:
+  workflow_dispatch:
+  push:
+    paths: ['browser/**', '.github/workflows/browser.yml']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: release-v5.3
+          target: esp32s3
+          path: browser
+          command: idf.py build && idf.py size
+
+      - name: Verify NVS stays disabled
+        run: |
+          for k in CONFIG_ESP_WIFI_NVS_ENABLED CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE; do
+            if grep -q "^$k=y" browser/sdkconfig; then echo "$k must be off"; exit 1; fi
+          done
+
+      - name: Size check and flash files
+        working-directory: browser
+        run: |
+          sudo chown -R "$USER" .
+          python3 tools/make_flash_files.py build/browser.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-flash-files
+          path: browser/flash/
