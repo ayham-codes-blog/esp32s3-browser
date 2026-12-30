@@ -1,0 +1,12 @@
+# browser/main/Kconfig.projbuild
+menu "Browser"
+    config BROWSER_LCD_FLIP
+        bool "Rotate the screen 180 degrees"
+        default n
+    config BROWSER_PROXY_PREFIX
+        string "Reader proxy URL prefix (empty = off)"
+        default ""
+        help
+            The page URL is appended to this prefix. F2 toggles it at run time.
+            The proxy operator sees every URL sent through it.
+endmenu

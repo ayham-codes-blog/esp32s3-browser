@@ -1,0 +1,4 @@
+# browser/main/idf_component.yml
+dependencies:
+  idf: ">=5.3"
+  espressif/esp_jpeg: "^1.2.0"

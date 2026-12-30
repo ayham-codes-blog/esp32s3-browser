@@ -1,0 +1,123 @@
+// browser/main/lcd.c
+#include <string.h>
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+#include "board.h"
+#include "font.h"
+#include "lcd.h"
+
+#define LINES 16
+static spi_device_handle_t spi;
+static uint16_t *fb, *line;
+static int clip0 = 0, clip1 = LCD_H;
+
+static void tx(int dc, const void *d, int n) {
+    spi_transaction_t t = { .length = (size_t)n * 8, .tx_buffer = d };
+    gpio_set_level(PIN_LCD_DC, dc);
+    spi_device_polling_transmit(spi, &t);
+}
+
+static void cmd(uint8_t c, const uint8_t *d, int n) {
+    static DMA_ATTR uint8_t buf[16];
+    buf[0] = c;
+    tx(0, buf, 1);
+    if (n) { memcpy(buf, d, n); tx(1, buf, n); }
+}
+
+void lcd_init(void) {
+    gpio_config_t io = { .pin_bit_mask = (1ULL << PIN_LCD_DC) | (1ULL << PIN_LCD_RST) | (1ULL << PIN_LCD_BL),
+                         .mode = GPIO_MODE_OUTPUT };
+    gpio_config(&io);
+    gpio_set_level(PIN_LCD_BL, 0);
+    spi_bus_config_t bus = { .mosi_io_num = PIN_LCD_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_LCD_SCK,
+                             .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = LCD_W * LINES * 2 };
+    spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+    spi_device_interface_config_t dev = { .clock_speed_hz = 40 * 1000 * 1000, .mode = 0,
+                                          .spics_io_num = -1, .queue_size = 1 };
+    spi_bus_add_device(SPI2_HOST, &dev, &spi);
+    fb = heap_caps_calloc(LCD_W * LCD_H, 2, MALLOC_CAP_SPIRAM);
+    line = heap_caps_malloc(LCD_W * LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+
+    gpio_set_level(PIN_LCD_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(PIN_LCD_RST, 1); vTaskDelay(pdMS_TO_TICKS(150));
+    cmd(0x01, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
+    cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
+    cmd(0x3A, (const uint8_t[]){ 0x55 }, 1);                    // RGB565
+#if CONFIG_BROWSER_LCD_FLIP
+    cmd(0x36, (const uint8_t[]){ 0xE8 }, 1);
+#else
+    cmd(0x36, (const uint8_t[]){ 0x28 }, 1);                    // landscape, BGR
+#endif
+    cmd(0x29, NULL, 0);
+    lcd_present(-1, -1);
+    gpio_set_level(PIN_LCD_BL, 1);
+}
+
+void lcd_clip(int y0, int y1) { clip0 = y0 < 0 ? 0 : y0; clip1 = y1 > LCD_H ? LCD_H : y1; }
+
+static inline void px(int x, int y, uint16_t c) {
+    if (x >= 0 && x < LCD_W && y >= clip0 && y < clip1) fb[y * LCD_W + x] = c;
+}
+
+void lcd_fill(int x, int y, int w, int h, uint16_t c) {
+    int x1 = x + w > LCD_W ? LCD_W : x + w, y1 = y + h > clip1 ? clip1 : y + h;
+    if (x < 0) x = 0;
+    if (y < clip0) y = clip0;
+    for (int j = y; j < y1; j++)
+        for (int i = x; i < x1; i++) fb[j * LCD_W + i] = c;
+}
+
+void lcd_frame(int x, int y, int w, int h, uint16_t c) {
+    lcd_fill(x, y, w, 1, c); lcd_fill(x, y + h - 1, w, 1, c);
+    lcd_fill(x, y, 1, h, c); lcd_fill(x + w - 1, y, 1, h, c);
+}
+
+void lcd_text(int x, int y, const char *s, int n, uint16_t fg, int scale, int style) {
+    int start = x;
+    for (int i = 0; i < n && s[i]; i++, x += FONT_W * scale) {
+        uint8_t c = (uint8_t)s[i];
+        if (c < 32 || c > 126) c = '?';
+        for (int row = 0; row < FONT_H; row++) {
+            uint8_t bits = FONT6X12[c - 32][row];
+            int slant = (style & ST_ITALIC) && row < 6 ? 1 : 0;
+            for (int col = 0; col < FONT_W; col++) {
+                if (!(bits & (1 << (FONT_W - 1 - col)))) continue;
+                for (int dy = 0; dy < scale; dy++)
+                    for (int dx = 0; dx < scale + ((style & ST_BOLD) ? 1 : 0); dx++)
+                        px(x + col * scale + dx + slant, y + row * scale + dy, fg);
+            }
+        }
+    }
+    if (style & ST_UNDERLINE) lcd_fill(start, y + 11 * scale, x - start, 1, fg);
+}
+
+void lcd_blit(int x, int y, int w, int h, const uint16_t *src) {
+    for (int j = 0; j < h; j++) {
+        if (y + j < clip0 || y + j >= clip1) continue;
+        for (int i = 0; i < w; i++) px(x + i, y + j, src[j * w + i]);
+    }
+}
+
+void lcd_present(int cx, int cy) {
+    static const uint8_t cols[4] = { 0, 0, (LCD_W - 1) >> 8, (LCD_W - 1) & 255 };
+    static const uint8_t rows[4] = { 0, 0, (LCD_H - 1) >> 8, (LCD_H - 1) & 255 };
+    cmd(0x2A, cols, 4);
+    cmd(0x2B, rows, 4);
+    cmd(0x2C, NULL, 0);
+    for (int y = 0; y < LCD_H; y += LINES) {
+        for (int j = 0; j < LINES; j++) {
+            for (int x = 0; x < LCD_W; x++) {
+                uint16_t c = fb[(y + j) * LCD_W + x];
+                int dx = x - cx, dy = y + j - cy;            // small arrow pointer
+                if (cx >= 0 && dy >= 0 && dy < 11 && dx >= 0 && dx <= (dy < 8 ? dy : 10 - dy))
+                    c = (dx == 0 || dx == dy || dy == 10 || (dy >= 8 && dx == 10 - dy)) ? 0x0000 : 0xFFFF;
+                line[j * LCD_W + x] = __builtin_bswap16(c);
+            }
+        }
+        tx(1, line, LCD_W * LINES * 2);
+    }
+}
