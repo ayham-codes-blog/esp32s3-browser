@@ -1,8 +1,10 @@
-// browser/main/main.c - UI, input, navigation
+// browser/main/main.c
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "driver/gpio.h"
+#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -22,12 +24,16 @@
 #include "esp_wifi.h"
 #include "lwip/sockets.h"
 
-// Optional read-only /wifi.txt on SD (line 1 SSID, line 2 password).
-// -1 = not compiled in. Set to the SCK GPIO only after checking your wiring.
+// Optional read-only /wifi.txt on SD (line 1 SSID, line 2 password). Off by default: an unverified
+// SCK pin can stall start-up. It needs BOTH BROWSER_SD_VERIFIED=1 and BROWSER_SD_SCK=<gpio>.
+#ifndef BROWSER_SD_VERIFIED
+#define BROWSER_SD_VERIFIED 0
+#endif
 #ifndef BROWSER_SD_SCK
 #define BROWSER_SD_SCK (-1)
 #endif
-#if BROWSER_SD_SCK >= 0
+#define BROWSER_SD (BROWSER_SD_VERIFIED && BROWSER_SD_SCK >= 0)
+#if BROWSER_SD
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
 #include "esp_vfs_fat.h"
@@ -64,6 +70,36 @@ static int reveal;                          // F1: show password characters
 
 static void draw(void);
 static void show(void) { lcd_present(have_mouse ? mx : -1, my); }
+
+// ---------- leaving the app ----------
+#define BOOT_BTN GPIO_NUM_0
+#define IDLE_EXIT_S 15
+
+// otadata is the only thing written; no NVS
+static void exit_to_menu(void) {
+    const esp_partition_t *menu = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
+    if (menu) esp_ota_set_boot_partition(menu);
+    esp_restart();
+}
+
+static void boot_button_init(void) {
+    gpio_config_t io = { .pin_bit_mask = 1ULL << BOOT_BTN, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE };
+    gpio_config(&io);
+}
+
+// Short press exits. Acts on release, so GPIO0 is never low during the restart (download mode).
+static void boot_button_poll(void) {
+    static int armed;
+    static int64_t down;
+    int64_t now = esp_timer_get_time();
+    if (!gpio_get_level(BOOT_BTN)) {
+        if (armed && !down) down = now;
+        return;
+    }
+    if (down && now - down > 30000 && now - down < 1500000) exit_to_menu();
+    down = 0;
+    armed = 1;
+}
 
 static void message(const char *a, const char *b) {
     lcd_clip(0, LCD_H);
@@ -319,11 +355,13 @@ static void draw(void) {
     uint16_t fg = editing_bar ? 0 : 0xFFFF;
     lcd_text(3, 2, "<", 1, fg, 1, ST_BOLD);
     const char *s = editing_bar ? bar : status[0] ? status : cur[0] ? cur : "Start page";
-    int room = 48;
+    int room = 44;
     int from = editing_bar && (int)bar_c > room - 1 ? (int)bar_c - room + 1 : 0;
     lcd_text(16, 2, s + from, room, fg, 1, 0);
     if (editing_bar) lcd_fill(16 + ((int)bar_c - from) * 6, 3, 1, 10, 0);
-    if (proxy_on) lcd_text(310, 2, "P", 1, RGB565(255, 180, 0), 1, ST_BOLD);
+    if (proxy_on) lcd_text(286, 2, "P", 1, RGB565(255, 180, 0), 1, ST_BOLD);
+    lcd_fill(LCD_W - 22, 0, 22, BAR_H, RGB565(150, 40, 40));        // exit to menu
+    lcd_text(LCD_W - 14, 2, "X", 1, 0xFFFF, 1, ST_BOLD);
     lcd_clip(0, LCD_H);
 }
 
@@ -361,7 +399,7 @@ static void reload(void) {
 static void on_key(const ps2_event_t *e) {
     dirty = 1;
     status[0] = 0;
-    if (e->hid == 0x45) esp_restart();                                    // F12
+    if (e->hid == 0x45) exit_to_menu();                                   // F12
     if (e->hid == 0x3E) { editing_bar = 0; reload(); return; }            // F5
     if (e->hid == 0x3F || ((e->mods & PS2_MOD_CTRL) && e->hid == 0x0F)) { focus_bar(); return; }
     if ((e->mods & PS2_MOD_ALT) && e->hid == 0x50) { editing_bar = 0; back(); return; }
@@ -402,7 +440,8 @@ static void click(void) {
     dirty = 1;
     status[0] = 0;
     if (my < BAR_H) {
-        if (mx < 14) back();
+        if (mx >= LCD_W - 22) exit_to_menu();
+        else if (mx < 14) back();
         else focus_bar();
         return;
     }
@@ -433,33 +472,15 @@ static int mouse_event(const ps2_event_t *e) {
 // ---------- PS/2 hot-plug ----------
 static int ps2_has(int kind) { return ps2_ports[0].kind == kind || ps2_ports[1].kind == kind; }
 
-// One port per second, only while both are quiet. Returns 1 if something was (un)plugged.
-static int ps2_hotplug(void) {
-    static int64_t last;
-    static int port, misses[2];
-    int64_t now = esp_timer_get_time();
-    if (now - last < 1000000 || now - ps2_ports[0].last_us < 1000000 || now - ps2_ports[1].last_us < 1000000) return 0;
-    last = now;
-    port ^= 1;
-    ps2_port_t *p = &ps2_ports[port];
-    int before = p->kind;
-    if (p->kind == PS2_NONE) {
-        ps2_init_port(port, port ? PIN_PS2B_DATA : PIN_PS2A_DATA, port ? PIN_PS2B_CLK : PIN_PS2A_CLK);
-    } else if (ps2_send(p, 0xF4)) {             // "enable" is ACKed by keyboards and mice
-        misses[port] = 0;
-        p->pkt_n = 0;
-    } else if (++misses[port] >= 2) {
-        misses[port] = 0;
-        ps2_release(p);
-    }
-    if (p->kind == before) return 0;
+static int hotplug(void) {
+    if (!ps2_hotplug(3)) return 0;
     have_mouse = ps2_has(PS2_MOUSE);
     buttons = 0;
     return 1;
 }
 
 // ---------- optional /wifi.txt (never written, never formatted) ----------
-#if BROWSER_SD_SCK >= 0
+#if BROWSER_SD
 static int read_trimmed(FILE *f, char *out, size_t cap) {
     char line[128];
     out[0] = 0;
@@ -478,7 +499,7 @@ static int read_trimmed(FILE *f, char *out, size_t cap) {
 
 static int read_wifi_txt(char *ssid, char *pass) {
     int ok = 0;
-#if BROWSER_SD_SCK >= 0
+#if BROWSER_SD
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI3_HOST;
     spi_bus_config_t bus = { .mosi_io_num = SD_MOSI, .miso_io_num = SD_MISO, .sclk_io_num = BROWSER_SD_SCK,
@@ -647,7 +668,14 @@ static void dns_poll(int sock) {
     sendto(sock, b, i, 0, (struct sockaddr *)&from, fl);
 }
 
-// Returns 1 with ssid/pass filled, 0 on Esc, timeout or error. Leaves Wi-Fi in STA mode.
+static void button_box(int x, int y, int w, const char *label, int focused) {
+    lcd_fill(x, y, w, 16, focused ? RGB565(230, 120, 0) : GREY);
+    lcd_text(x + 6, y + 2, label, (w - 8) / 6, 0, 1, ST_BOLD);
+}
+
+static int hit(int x, int y, int w) { return mx >= x && mx < x + w && my >= y && my < y + 16; }
+
+// Returns 1 with ssid/pass filled, 0 on Esc/Back, timeout or error. Leaves Wi-Fi in STA mode.
 static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     static esp_netif_t *ap;
     httpd_handle_t srv = NULL;
@@ -693,20 +721,32 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     lcd_text(8, 86, "2. Open http://" AP_IP, 51, 0xFFFF, 1, 0);
     lcd_text(8, 120, "This setup network is open: the password", 51, GREY, 1, 0);
     lcd_text(8, 134, "you send is not encrypted.", 51, GREY, 1, 0);
-    lcd_text(8, 200, "Esc cancels (auto-off after 5 minutes)", 51, GREY, 1, 0);
+    lcd_text(8, 200, "Esc/Back cancels (auto-off after 5 min)", 51, GREY, 1, 0);
+    lcd_text(8, 224, "F12 or BOOT button: menu", 51, GREY, 1, 0);
+    button_box(160, 1, 56, "[Back]", 0);
+    button_box(220, 1, 98, "[Exit to Menu]", 0);
     show();
+    buttons = 0;
 
     int64_t end = esp_timer_get_time() + 300 * 1000000LL;
     while (!portal_done && esp_timer_get_time() < end) {
         ps2_event_t e;
         int cancel = 0;
         while (ps2_poll(&e)) {
-            if (e.type == PS2_EV_MOUSE) { mouse_event(&e); show(); continue; }
-            if (e.hid == 0x45) esp_restart();
+            if (e.type == PS2_EV_MOUSE) {
+                if (mouse_event(&e) & 1) {
+                    if (hit(220, 1, 98)) exit_to_menu();
+                    if (hit(160, 1, 56)) cancel = 1;
+                }
+                show();
+                continue;
+            }
+            if (e.hid == 0x45) exit_to_menu();
             if (e.hid == 0x29) cancel = 1;
         }
         if (cancel) break;
-        if (ps2_hotplug()) show();
+        boot_button_poll();
+        if (hotplug()) show();
         dns_poll(sock);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -725,81 +765,112 @@ out:
 }
 
 // ---------- Wi-Fi login (RAM only) ----------
-enum { F_LIST, F_SSID, F_PASS, F_CONNECT, F_TABLET, F_COUNT };
+enum { F_LIST, F_SSID, F_PASS, F_CONNECT, F_RESCAN, F_TABLET, F_EXIT, F_COUNT };
 #define ROWS 8
+#define MAX_NETS 12
 
-static void button_box(int x, int w, const char *label, int focused) {
-    lcd_fill(x, 176, w, 16, focused ? RGB565(230, 120, 0) : GREY);
-    lcd_text(x + 6, 178, label, (w - 8) / 6, 0, 1, ST_BOLD);
+// Non-blocking scan, so input, the BOOT button and the countdown stay alive
+static volatile int scan_done;
+static void on_scan_done(void *arg, esp_event_base_t base, int32_t id, void *data) { scan_done = 1; }
+
+static int scan_start(void) {
+    static esp_event_handler_instance_t handler;
+    if (!handler && esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done,
+                                                        NULL, &handler) != ESP_OK) return 0;
+    esp_wifi_disconnect();                              // a pending connect would block the scan
+    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
+        esp_wifi_start() != ESP_OK) return 0;
+    scan_done = 0;
+    return esp_wifi_scan_start(NULL, false) == ESP_OK;
+}
+
+// Copies unique names (strongest first) and frees the driver's scan list
+static int scan_collect(char (*nets)[33], int max) {
+    uint16_t count = 24;
+    wifi_ap_record_t *rec = heap_caps_calloc(count, sizeof(*rec), MALLOC_CAP_SPIRAM);
+    int n = 0;
+    if (!rec) { esp_wifi_clear_ap_list(); return 0; }
+    if (esp_wifi_scan_get_ap_records(&count, rec) != ESP_OK) count = 0;
+    for (int i = 0; i < count && n < max; i++) {
+        const char *name = (const char *)rec[i].ssid;
+        int dup = 0;
+        for (int j = 0; j < n; j++) dup |= !strcmp(nets[j], name);
+        if (!dup) snprintf(nets[n++], 33, "%s", name);
+    }
+    free(rec);
+    return n;
+}
+
+// Seconds until the automatic return to the menu, or -1 once anyone is using the device
+static int idle_countdown(void) {
+    wifi_sta_list_t clients;
+    wifi_mode_t mode;
+    if (ps2_input_count) return -1;
+    if (esp_wifi_get_mode(&mode) == ESP_OK && (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA) &&
+        esp_wifi_ap_get_sta_list(&clients) == ESP_OK && clients.num) return -1;
+    int left = IDLE_EXIT_S - (int)(esp_timer_get_time() / 1000000);
+    if (left <= 0) exit_to_menu();
+    return left;
 }
 
 static void wifi_login(void) {
-    static char nets[12][33], ssid[33], pass[64];       // kept across failed attempts
+    static char nets[MAX_NETS][33], ssid[33], pass[64];     // kept across failed attempts
     static size_t ssid_c, pass_c;
     const char *note = "";
     int n = 0, sel = 0, top = 0, f = F_SSID, rescan = 1, auto_try = 0;
+    int scanning = 0, redraw = 1, countdown = -1, portal_used = 0;
+    int64_t scan_end = 0;
 
     if (read_wifi_txt(ssid, pass)) auto_try = 1;
     ssid_c = strlen(ssid);
     pass_c = strlen(pass);
+    buttons = 0;
 
     for (;;) {
         int connect = 0, tablet = 0, pick = 0;
-        if (auto_try) { auto_try = 0; connect = 1; }
-        else {
-            if (rescan) {
-                message("Scanning Wi-Fi...", "");
-                n = net_scan(nets, 12);
-                if (n < 0) n = 0;
-                rescan = sel = top = 0;
-                f = n ? F_LIST : F_SSID;
-            }
-            if (sel < top) top = sel;
-            if (sel >= top + ROWS) top = sel - ROWS + 1;
+        if (auto_try) { auto_try = 0; rescan = 0; connect = 1; }
 
-            lcd_clip(0, LCD_H);
-            lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
-            lcd_text(8, 4, "Wi-Fi login", 51, 0xFFFF, 1, ST_BOLD);
-            if (!n) lcd_text(8, 24, "No networks found (F5 rescans)", 51, GREY, 1, 0);
-            for (int i = top; i < n && i < top + ROWS; i++) {
-                int y = 20 + (i - top) * 14;
-                if (i == sel) lcd_fill(4, y, LCD_W - 8, 14, f == F_LIST ? RGB565(40, 90, 160) : RGB565(45, 55, 75));
-                lcd_text(8, y + 1, ssid_label(nets[i]), 32, 0xFFFF, 1, 0);
-            }
-            lcd_text(8, 139, "Name:", 5, 0xFFFF, 1, 0);
-            lcd_text(8, 157, "Pass:", 5, 0xFFFF, 1, 0);
-            lcd_fill(46, 136, 270, 15, 0xFFFF);
-            lcd_fill(46, 154, 270, 15, 0xFFFF);
-            draw_field(46, 137, 270, ssid, ssid_c, f == F_SSID, 0);
-            draw_field(46, 155, 270, pass, pass_c, f == F_PASS, !reveal);
-            button_box(8, 130, "Connect (Enter)", f == F_CONNECT);
-            button_box(150, 154, "[Tablet Setup (F2)]", f == F_TABLET);
-            lcd_text(8, 198, note, 51, RGB565(255, 180, 0), 1, 0);
-            lcd_text(8, 224, "Tab focus  F1 show  F5 rescan  F12 menu", 51, GREY, 1, 0);
-            show();
+        if (rescan) {
+            rescan = n = sel = top = 0;
+            scanning = scan_start();
+            scan_end = esp_timer_get_time() + 10 * 1000000LL;
+            if (!scanning) note = "Scan failed: F5 retries";
+            redraw = 1;
+        }
+        if (scanning && (scan_done || esp_timer_get_time() > scan_end)) {
+            if (!scan_done) esp_wifi_scan_stop();
+            n = scan_collect(nets, MAX_NETS);
+            scanning = 0;
+            sel = top = 0;
+            if (n && f == F_SSID && !ssid[0]) f = F_LIST;
+            redraw = 1;
+        }
 
-            ps2_event_t e;
-            for (;;) {
-                if (ps2_poll(&e)) {
-                    if (e.type == PS2_EV_KEY) break;
-                    if (mouse_event(&e) & 1) break;
+        boot_button_poll();
+        int left = portal_used ? -1 : idle_countdown();
+        if (left != countdown) { countdown = left; redraw = 1; }
+        if (hotplug()) redraw = 1;
+
+        ps2_event_t e;
+        if (!connect && ps2_poll(&e)) {
+            if (e.type == PS2_EV_MOUSE) {
+                if (!(mouse_event(&e) & 1)) {
                     show();
                 } else {
-                    if (ps2_hotplug()) show();
-                    vTaskDelay(pdMS_TO_TICKS(10));
+                    redraw = 1;
+                    if (hit(92, 1, 124)) tablet = 1;
+                    else if (hit(220, 1, 98)) exit_to_menu();
+                    else if (my >= 20 && my < 20 + ROWS * 14 && top + (my - 20) / 14 < n) {
+                        sel = top + (my - 20) / 14;
+                        pick = 1;
+                    } else if (my >= 136 && my < 151) f = F_SSID;
+                    else if (my >= 154 && my < 169) f = F_PASS;
+                    else if (hit(8, 176, 150)) connect = 1;
+                    else if (hit(166, 176, 100)) { rescan = 1; note = ""; }
                 }
-            }
-
-            if (e.type == PS2_EV_MOUSE) {
-                if (my >= 20 && my < 20 + ROWS * 14 && top + (my - 20) / 14 < n) {
-                    sel = top + (my - 20) / 14;
-                    pick = 1;
-                } else if (my >= 136 && my < 151) f = F_SSID;
-                else if (my >= 154 && my < 169) f = F_PASS;
-                else if (my >= 176 && my < 192 && mx >= 8 && mx < 138) connect = 1;
-                else if (my >= 176 && my < 192 && mx >= 150 && mx < 304) tablet = 1;
             } else {
-                if (e.hid == 0x45) esp_restart();
+                redraw = 1;
+                if (e.hid == 0x45) exit_to_menu();                        // F12
                 else if (e.hid == 0x3B) tablet = 1;                       // F2
                 else if (e.hid == 0x3E) { rescan = 1; note = ""; }        // F5
                 else if (e.hid == 0x3A) reveal = !reveal;                 // F1
@@ -807,6 +878,8 @@ static void wifi_login(void) {
                 else if (e.hid == 0x28 || e.hid == 0x58) {
                     if (f == F_LIST && n) pick = 1;
                     else if (f == F_TABLET) tablet = 1;
+                    else if (f == F_EXIT) exit_to_menu();
+                    else if (f == F_RESCAN) { rescan = 1; note = ""; }
                     else connect = 1;
                 }
                 else if (f == F_SSID) line_edit(ssid, sizeof(ssid), &ssid_c, &e);
@@ -814,6 +887,8 @@ static void wifi_login(void) {
                 else if (f == F_LIST && e.hid == 0x52 && sel > 0) sel--;
                 else if (f == F_LIST && e.hid == 0x51 && sel < n - 1) sel++;
             }
+        } else if (!connect && !redraw) {
+            vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
         }
 
         if (pick) {
@@ -829,14 +904,22 @@ static void wifi_login(void) {
             ssid_c = strlen(ssid);
             pass_c = strlen(pass);
         }
+        if ((tablet || connect) && scanning) {
+            esp_wifi_scan_stop();
+            n = scan_collect(nets, MAX_NETS);
+            scanning = 0;
+        }
         if (tablet) {
             if (tablet_setup(nets, n, ssid, pass)) {
-                connect = 1;
+                portal_used = connect = 1;
                 ssid_c = strlen(ssid);
                 pass_c = strlen(pass);
             } else note = "Tablet Setup closed";
+            buttons = 0;
+            redraw = 1;
         }
         if (connect) {
+            redraw = 1;
             if (!ssid[0]) { note = "Enter a network name first"; f = F_SSID; }
             else if (pass[0] && strlen(pass) < 8) { note = "Password: 8+ characters, or empty if open"; f = F_PASS; }
             else {
@@ -846,7 +929,42 @@ static void wifi_login(void) {
                 f = F_PASS;
             }
         }
+
+        if (!redraw) continue;
+        redraw = 0;
+        if (sel < top) top = sel;
+        if (sel >= top + ROWS) top = sel - ROWS + 1;
+
+        lcd_clip(0, LCD_H);
+        lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
+        lcd_text(4, 4, "Wi-Fi login", 11, 0xFFFF, 1, ST_BOLD);
+        button_box(92, 1, 124, "[Tablet Setup (F2)]", f == F_TABLET);
+        button_box(220, 1, 98, "[Exit to Menu]", f == F_EXIT);
+        if (scanning) lcd_text(8, 24, "Scanning Wi-Fi...", 51, GREY, 1, 0);
+        else if (!n) lcd_text(8, 24, "No networks found (F5 rescans)", 51, GREY, 1, 0);
+        for (int i = top; i < n && i < top + ROWS; i++) {
+            int y = 20 + (i - top) * 14;
+            if (i == sel) lcd_fill(4, y, LCD_W - 8, 14, f == F_LIST ? RGB565(40, 90, 160) : RGB565(45, 55, 75));
+            lcd_text(8, y + 1, ssid_label(nets[i]), 32, 0xFFFF, 1, 0);
+        }
+        lcd_text(8, 139, "Name:", 5, 0xFFFF, 1, 0);
+        lcd_text(8, 157, "Pass:", 5, 0xFFFF, 1, 0);
+        lcd_fill(46, 136, 270, 15, 0xFFFF);
+        lcd_fill(46, 154, 270, 15, 0xFFFF);
+        draw_field(46, 137, 270, ssid, ssid_c, f == F_SSID, 0);
+        draw_field(46, 155, 270, pass, pass_c, f == F_PASS, !reveal);
+        button_box(8, 176, 150, "Connect (Enter)", f == F_CONNECT);
+        button_box(166, 176, 100, "Rescan (F5)", f == F_RESCAN);
+        lcd_text(8, 196, note, 51, RGB565(255, 180, 0), 1, 0);
+        if (countdown > 0) {
+            char line[40];
+            snprintf(line, sizeof(line), "Returning to menu in %ds", countdown);
+            lcd_text(8, 210, line, 51, 0xFFFF, 1, ST_BOLD);
+        }
+        lcd_text(8, 224, "Tab focus  F1 show  F12/BOOT menu", 51, GREY, 1, 0);
+        show();
     }
+    if (scanning) esp_wifi_scan_stop();
     memset(pass, 0, sizeof(pass));
     reveal = 0;
 }
@@ -857,21 +975,22 @@ void app_main(void) {
     if (menu) esp_ota_set_boot_partition(menu);
 
     proxy_on = CONFIG_BROWSER_PROXY_PREFIX[0] != 0;
+    boot_button_init();
     lcd_init();
-    message("ESP32 Browser", "Looking for PS/2 devices...");
+    lcd_clip(0, LCD_H);
+    lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));       // never leave the panel white
+    message("ESP32 Browser", "Starting...");
     vTaskDelay(pdMS_TO_TICKS(400));                  // devices need time after power-on
     int a = ps2_init_port(0, PIN_PS2A_DATA, PIN_PS2A_CLK);
     int b = ps2_init_port(1, PIN_PS2B_DATA, PIN_PS2B_CLK);
-    have_mouse = a == PS2_MOUSE || b == PS2_MOUSE;
-    if (!ps2_has(PS2_KEYBOARD)) {
-        message("No PS/2 keyboard found", "Plug one in (F12 later returns to menu)");
-        while (!ps2_has(PS2_KEYBOARD)) { ps2_hotplug(); vTaskDelay(pdMS_TO_TICKS(100)); }
-    }
-
+    have_mouse = a == PS2_MOUSE || b == PS2_MOUSE;   // nothing found is fine: hot-plug continues
     page.arena.base = heap_caps_malloc(ARENA_SIZE, MALLOC_CAP_SPIRAM);
     page.arena.size = ARENA_SIZE;
     history = heap_caps_malloc(HIST_MAX * URL_MAX, MALLOC_CAP_SPIRAM);
-    if (!page.arena.base || !history) { message("PSRAM allocation failed", ""); for (;;) vTaskDelay(1000); }
+    if (!page.arena.base || !history) {
+        message("PSRAM allocation failed", "Press BOOT for the menu");
+        for (;;) { boot_button_poll(); vTaskDelay(pdMS_TO_TICKS(20)); }
+    }
 
     net_init();
     wifi_login();
@@ -889,7 +1008,8 @@ void app_main(void) {
             if (pressed & 2) back();
             moved = 1;
         }
-        if (ps2_hotplug()) moved = 1;
+        boot_button_poll();
+        if (hotplug()) moved = 1;
         if (dirty) { dirty = 0; draw(); show(); }
         else if (moved) show();
         vTaskDelay(pdMS_TO_TICKS(15));
