@@ -2,7 +2,17 @@
 idf_component_register(
     SRCS "main.c" "lcd.c" "net.c" "html.c" "url.c" "image.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_wifi esp_netif esp_event esp_http_client mbedtls app_update
-             esp_partition driver esp_timer esp_rom heap)
-             esp_http_server
+    PRIV_REQUIRES
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        esp_http_server
+        mbedtls
+        driver
+        esp_timer
+        esp_lcd
+        esp_psram
+        esp_rom
+)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)
