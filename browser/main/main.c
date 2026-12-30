@@ -75,8 +75,13 @@ static void show(void) { lcd_present(have_mouse ? mx : -1, my); }
 #define BOOT_BTN GPIO_NUM_0
 #define IDLE_EXIT_S 15
 
+// Crash breadcrumb in RTC RAM (no flash, no NVS). Survives a panic reset; cleared on a clean exit.
+#define CRUMB 0xB7C0DE00u
+static RTC_NOINIT_ATTR uint32_t crumb;
+
 // otadata is the only thing written; no NVS
 static void exit_to_menu(void) {
+    crumb = 0;
     const esp_partition_t *menu = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
     if (menu) esp_ota_set_boot_partition(menu);
     esp_restart();
@@ -106,6 +111,30 @@ static void message(const char *a, const char *b) {
     lcd_fill(0, 90, LCD_W, 60, RGB565(20, 30, 50));
     lcd_text(8, 104, a, 51, 0xFFFF, 1, ST_BOLD);
     lcd_text(8, 124, b, 51, GREY, 1, 0);
+    show();
+}
+
+// Shows a failed call on screen for 3 s instead of aborting. Returns 1 on ESP_OK.
+static int ok_or_show(const char *what, esp_err_t err) {
+    if (err == ESP_OK) return 1;
+    char a[52], b[52];
+    snprintf(a, sizeof(a), "%s failed", what);
+    snprintf(b, sizeof(b), "%s (0x%X)", esp_err_to_name(err), (unsigned)err);
+    printf("%s: %s\n", a, b);
+    message(a, b);
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    return 0;
+}
+
+static const char *const STEPS[] = { "LCD", "PS2", "WiFi", "UI" };
+
+static void step(int n) {
+    char s[24];
+    crumb = CRUMB | n;
+    snprintf(s, sizeof(s), "[%d/4] %s", n, STEPS[n - 1]);
+    printf("%s\n", s);
+    lcd_clip(0, LCD_H);
+    lcd_text(8, 8 + n * 16, s, 23, 0xFFFF, 1, ST_BOLD);
     show();
 }
 
@@ -695,14 +724,17 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
 
     esp_wifi_disconnect();
     if (!ap) ap = esp_netif_create_default_wifi_ap();
-    if (!ap || esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_AP) != ESP_OK ||
-        esp_wifi_set_config(WIFI_IF_AP, &wc) != ESP_OK || esp_wifi_start() != ESP_OK) goto out;
+    if (!ap) { ok_or_show("AP netif", ESP_FAIL); goto out; }
+    if (!ok_or_show("Wi-Fi storage", esp_wifi_set_storage(WIFI_STORAGE_RAM)) ||
+        !ok_or_show("Wi-Fi AP mode", esp_wifi_set_mode(WIFI_MODE_AP)) ||
+        !ok_or_show("Wi-Fi AP config", esp_wifi_set_config(WIFI_IF_AP, &wc)) ||
+        !ok_or_show("Wi-Fi AP start", esp_wifi_start())) goto out;
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    if (httpd_start(&srv, &cfg) != ESP_OK) goto out;
+    if (!ok_or_show("Portal server", httpd_start(&srv, &cfg))) goto out;
     const httpd_uri_t get = { .uri = "/*", .method = HTTP_GET, .handler = portal_get };
     const httpd_uri_t post = { .uri = "/save", .method = HTTP_POST, .handler = portal_post };
     httpd_register_uri_handler(srv, &get);
@@ -713,7 +745,10 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(53);
-    if (sock < 0 || bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) goto out;
+    if (sock < 0 || bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        ok_or_show("Portal DNS", ESP_FAIL);
+        goto out;
+    }
 
     lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
     lcd_text(8, 20, "Tablet Setup", 51, 0xFFFF, 2, ST_BOLD);
@@ -775,13 +810,14 @@ static void on_scan_done(void *arg, esp_event_base_t base, int32_t id, void *dat
 
 static int scan_start(void) {
     static esp_event_handler_instance_t handler;
-    if (!handler && esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done,
-                                                        NULL, &handler) != ESP_OK) return 0;
+    if (!handler && !ok_or_show("Scan handler", esp_event_handler_instance_register(
+            WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done, NULL, &handler))) return 0;
     esp_wifi_disconnect();                              // a pending connect would block the scan
-    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
-        esp_wifi_start() != ESP_OK) return 0;
+    if (!ok_or_show("Wi-Fi storage", esp_wifi_set_storage(WIFI_STORAGE_RAM)) ||
+        !ok_or_show("Wi-Fi STA mode", esp_wifi_set_mode(WIFI_MODE_STA)) ||
+        !ok_or_show("Wi-Fi start", esp_wifi_start())) return 0;
     scan_done = 0;
-    return esp_wifi_scan_start(NULL, false) == ESP_OK;
+    return ok_or_show("Wi-Fi scan", esp_wifi_scan_start(NULL, false));
 }
 
 // Copies unique names (strongest first) and frees the driver's scan list
@@ -969,18 +1005,27 @@ static void wifi_login(void) {
     reveal = 0;
 }
 
-void app_main(void) {
-    // Next reset goes back to the menu. Only otadata is written.
-    const esp_partition_t *menu = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
-    if (menu) esp_ota_set_boot_partition(menu);
+// Everything runs here: the default main-task stack is too small for Wi-Fi, TLS and page layout
+#define APP_STACK 16384
 
+static void browser_task(void *arg) {
+    uint32_t last = crumb;
+    crumb = CRUMB | 1;
     proxy_on = CONFIG_BROWSER_PROXY_PREFIX[0] != 0;
-    boot_button_init();
     lcd_init();
     lcd_clip(0, LCD_H);
     lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));       // never leave the panel white
-    message("ESP32 Browser", "Starting...");
+    show();
+    if ((last & ~0xFFu) == CRUMB && (last & 0xFF) >= 1 && (last & 0xFF) <= 4) {
+        char s[52];
+        snprintf(s, sizeof(s), "Stopped at step [%d/4] %s", (int)(last & 0xFF), STEPS[(last & 0xFF) - 1]);
+        message("Last run ended unexpectedly", s);
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
+    }
+    step(1);
     vTaskDelay(pdMS_TO_TICKS(400));                  // devices need time after power-on
+    step(2);
     int a = ps2_init_port(0, PIN_PS2A_DATA, PIN_PS2A_CLK);
     int b = ps2_init_port(1, PIN_PS2B_DATA, PIN_PS2B_CLK);
     have_mouse = a == PS2_MOUSE || b == PS2_MOUSE;   // nothing found is fine: hot-plug continues
@@ -988,11 +1033,13 @@ void app_main(void) {
     page.arena.size = ARENA_SIZE;
     history = heap_caps_malloc(HIST_MAX * URL_MAX, MALLOC_CAP_SPIRAM);
     if (!page.arena.base || !history) {
-        message("PSRAM allocation failed", "Press BOOT for the menu");
-        for (;;) { boot_button_poll(); vTaskDelay(pdMS_TO_TICKS(20)); }
+        ok_or_show("PSRAM allocation", ESP_ERR_NO_MEM);
+        exit_to_menu();
     }
 
+    step(3);
     net_init();
+    step(4);
     wifi_login();
     show_home();
 
@@ -1014,4 +1061,15 @@ void app_main(void) {
         else if (moved) show();
         vTaskDelay(pdMS_TO_TICKS(15));
     }
+}
+
+void app_main(void) {
+    // Next reset goes back to the menu. Only otadata is written.
+    const esp_partition_t *menu = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
+    esp_err_t err = menu ? esp_ota_set_boot_partition(menu) : ESP_ERR_NOT_FOUND;
+    boot_button_init();
+    if (err == ESP_OK && xTaskCreatePinnedToCore(browser_task, "browser", APP_STACK, NULL, 1, NULL, 0) == pdPASS) return;
+    lcd_init();
+    ok_or_show(err == ESP_OK ? "Browser task" : "Boot menu select", err == ESP_OK ? ESP_ERR_NO_MEM : err);
+    exit_to_menu();
 }
