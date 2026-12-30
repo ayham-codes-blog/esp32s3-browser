@@ -1,10 +1,14 @@
 // Boot_Menu/Boot_Menu.ino
+#include <SPI.h>           // must stay above LovyanGFX (SPIClass on core 3.1.1)
 #include <LovyanGFX.hpp>
 #include <BleGamepad.h>
-#include <SPI.h>
 #include <time.h>
 #include <sys/time.h>
+// 0 = this sketch never reads or writes NVS; the clock survives soft reboots only.
+#define BOOT_CLOCK_NVS 0
+#if BOOT_CLOCK_NVS
 #include "nvs.h"
+#endif
 #include "driver/gpio.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -103,25 +107,63 @@ static bool ps2PortB = false;        // PS/2 device on GPIO 5/6: Sega polling is
 static bool mousePresent = false;
 static int mouseX = 160, mouseY = 120;
 
+// Flicker-free pointer: it is composed into the canvas, only the changed rectangles are pushed,
+// then the pixels under it are put back, so the canvas never keeps a pointer.
+constexpr int CUR_W = 8, CUR_H = 11;
+
+static void pushRegion(int x, int y) {
+  lcd.setClipRect(x, y, CUR_W, CUR_H);
+  canvas.pushSprite(0, 0);
+  lcd.clearClipRect();
+}
+
+// Save-under pointer. Every draw function calls beginDraw() first, so nothing is ever painted over
+// (or saved from) a canvas that still holds the pointer.
+static uint16_t curUnder[CUR_W * CUR_H];
+static int curX = 0, curY = 0;
+static bool curInCanvas = false;
+
+static void cursorRestore() {
+  if (!curInCanvas) return;
+  for (int j = 0; j < CUR_H; j++)
+    for (int i = 0; i < CUR_W; i++) canvas.drawPixel(curX + i, curY + j, curUnder[j * CUR_W + i]);
+  curInCanvas = false;
+}
+
+static void beginDraw() {
+  cursorRestore();
+  uiDirty = true;
+}
+
+// Call after every draw pass: the pointer is redrawn each time the screen changes or it moves
 static void present() {
   static int oldX = -1, oldY = -1;
   if (ui != &canvas) return;
   bool show = mousePresent && appMode == 0;
   int x = show ? mouseX : -1, y = show ? mouseY : -1;
   if (!uiDirty && x == oldX && y == oldY) return;
+
+  cursorRestore();
+  if (show) {
+    curX = x;
+    curY = y;
+    for (int j = 0; j < CUR_H; j++)
+      for (int i = 0; i < CUR_W; i++) curUnder[j * CUR_W + i] = canvas.readPixel(x + i, y + j);
+    canvas.fillTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_WHITE);
+    canvas.drawTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_BLACK);
+    curInCanvas = true;
+  }
+
   lcd.startWrite();
   if (uiDirty) {
     canvas.pushSprite(0, 0);
-  } else if (oldX >= 0) {                       // restore what was under the old pointer
-    lcd.setClipRect(oldX, oldY, 9, 12);
-    canvas.pushSprite(0, 0);
-    lcd.clearClipRect();
-  }
-  if (show) {
-    lcd.fillTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_WHITE);
-    lcd.drawTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_BLACK);
+  } else {
+    if (oldX >= 0) pushRegion(oldX, oldY);      // erases the old pointer
+    if (show) pushRegion(x, y);                 // draws the new one
   }
   lcd.endWrite();
+
+  cursorRestore();
   oldX = x;
   oldY = y;
   uiDirty = false;
@@ -977,7 +1019,6 @@ bool bleStarted = false;
 bool lastBleConn = false;
 bool screenSleeping = false;
 bool manualWake = false;
-bool lastKbConn = false;
 unsigned long bleWakeTimer = 0;
 
 constexpr int MAX_ENTRIES = 16;   // ESP32 allows at most 16 OTA app slots
@@ -1084,20 +1125,24 @@ static void clockSetSystem(time_t t) {
 }
 
 static void clockSave() {
+#if BOOT_CLOCK_NVS
   nvs_handle_t h;
   if (nvs_open("boot_clk", NVS_READWRITE, &h) != ESP_OK) return;
   if (nvs_set_i64(h, "epoch", (int64_t)time(NULL)) == ESP_OK) nvs_commit(h);
   nvs_close(h);
+#endif
 }
 
 static void clockRestore() {
   if (time(NULL) >= CLOCK_MIN_VALID) return;        // RTC kept the time over a soft reboot
   int64_t saved = 0;
+#if BOOT_CLOCK_NVS
   nvs_handle_t h;
   if (nvs_open("boot_clk", NVS_READONLY, &h) == ESP_OK) {
     nvs_get_i64(h, "epoch", &saved);
     nvs_close(h);
   }
+#endif
   clockSetSystem(saved >= CLOCK_MIN_VALID ? (time_t)saved : CLOCK_DEFAULT);
 }
 
@@ -1120,7 +1165,7 @@ constexpr uint16_t C_BAD    = rgb(240, 80, 80);
 
 // Single-line text clipped to maxW pixels with a ".." tail. Uses the current font.
 static void drawFit(const char* text, int x, int y, int maxW, uint16_t fg, uint16_t bg) {
-  uiDirty = true;
+  beginDraw();
   char buf[64];
   snprintf(buf, sizeof(buf), "%s", text);
   size_t n = strlen(buf);
@@ -1142,6 +1187,7 @@ static void useCardFont()  { ui->setFont(&fonts::Font2); ui->setTextSize(1); ui-
 static int pageOf(int idx) { return idx / PER_PAGE; }
 
 void drawHeader() {
+  beginDraw();
   ui->fillRect(0, 0, 320, 25, C_BG);
   useCardFont();
   drawFit("ESP32-S3 BOOT MENU", 6, 4, 150, C_ACCENT, C_BG);
@@ -1164,6 +1210,7 @@ void drawHeader() {
 }
 
 void drawCard(int idx) {
+  beginDraw();
   if (idx < 0 || pageOf(idx) != pageOf(selected)) return;
   int slot = idx % PER_PAGE;
   int x = (slot < PER_COL) ? 4 : 162;
@@ -1200,6 +1247,7 @@ static void formatSize(uint64_t bytes, char* out, size_t len) {
 }
 
 static void drawStoreRow(StoreId id, int y) {
+  beginDraw();
   const char* name = (id == STORE_SD) ? "SD " : "USB";
   StoreInfo s = readStore(id);
   char line[64], a[12], b[12];
@@ -1240,12 +1288,15 @@ void drawStorage() {
 }
 
 static bool ps2Keyboard() { return ps2_ports[0].kind == PS2_KEYBOARD || ps2_ports[1].kind == PS2_KEYBOARD; }
+static bool ps2Mouse()    { return ps2_ports[0].kind == PS2_MOUSE || ps2_ports[1].kind == PS2_MOUSE; }
+static int  inputState()  { return (kbConnected ? 1 : 0) | (ps2Keyboard() ? 2 : 0) | (ps2Mouse() ? 4 : 0); }
 
 // Page indicator, bottom right: "1/2" followed by one dot per page
 static int totalPages() { return (numEntries + 7) / 8; }
 static int indicatorX() { return 316 - (18 + 4 + 9 * totalPages()); }
 
 static void drawPageIndicator() {
+  beginDraw();
   int x = indicatorX();
   char pg[24];
   snprintf(pg, sizeof(pg), "%d/%d", pageOf(selected) + 1, totalPages());
@@ -1259,6 +1310,7 @@ static void drawPageIndicator() {
 
 // Footer: selected partition, input status, key hints
 void drawFooter() {
+  beginDraw();
   ui->fillRect(0, 204, 320, 36, C_BG);
   ui->drawFastHLine(4, 204, 312, C_BORDER);
   useSmallFont();
@@ -1271,14 +1323,16 @@ void drawFooter() {
   drawFit(line, 5, 208, 310, C_ACCENT, C_BG);
 
   const char* pad = (padType == 1) ? "Pad: PS1/Wireless" : (padType == 2) ? "Pad: Sega 6B" : "Pad: none";
-  drawFit(pad, 5, 219, 150, padType ? C_OK : C_WARN, C_BG);
-  drawFit(kbConnected ? "Keyboard: USB" : ps2Keyboard() ? "Keyboard: PS/2" : "Keyboard: none", 162, 219, 153,
+  drawFit(pad, 5, 219, 108, padType ? C_OK : C_WARN, C_BG);
+  drawFit(kbConnected ? "KB: USB" : ps2Keyboard() ? "KB: PS/2" : "KB: none", 122, 219, 72,
           (kbConnected || ps2Keyboard()) ? C_OK : C_DIM, C_BG);
+  drawFit(ps2Mouse() ? "Mouse: PS/2" : "Mouse: none", 202, 219, 113, ps2Mouse() ? C_OK : C_DIM, C_BG);
   drawFit("Move:D-pad/WASD  Boot:X/Enter  Clock:SEL/T", 5, 230, 310, C_DIM, C_BG);
   drawPageIndicator();
 }
 
 void drawMenuScreen() {
+  beginDraw();
   screenSleeping = false;
   editingClock = false;
   storagePaused = false;
@@ -1303,6 +1357,7 @@ static int daysInMonth(int y, int m) {
 }
 
 static void drawBox(int x, int y, int w, const char* text, bool sel) {
+  beginDraw();
   uint16_t bg = sel ? C_ACCENT : C_BG;
   ui->fillRoundRect(x, y, w, 24, 4, bg);
   ui->drawRoundRect(x, y, w, 24, 4, sel ? C_ACCENT : C_BORDER);
@@ -1323,6 +1378,7 @@ static void drawEditorFields() {
 }
 
 void openClockEditor() {
+  beginDraw();
   time_t now = time(NULL);
   struct tm t;
   localtime_r(&now, &t);
@@ -1378,7 +1434,7 @@ static void editorNav(NavCmd c) {
 }
 
 void drawBleScreen(bool keepAwake) {
-  uiDirty = true;
+  beginDraw();
   screenSleeping = false;
   useSmallFont();
   bleWakeTimer = millis();
@@ -1551,24 +1607,89 @@ void handleKey(uint8_t k) {
   }
 }
 
+static void editorMouse(uint8_t pressed, int wheel) {
+  if (wheel && edField < 5) editorNav(wheel < 0 ? NAV_UP : NAV_DOWN);
+  if (!editingClock) return;
+  if (pressed & 0x02) { editorNav(NAV_BACK); return; }
+  if (!(pressed & 0x01) || ui != &canvas) return;
+
+  static const int xs[5] = { 24, 94, 138, 196, 252 };
+  static const int ws[5] = { 60, 36, 36, 36, 36 };
+  if (mouseY >= 100 && mouseY < 124) {
+    for (int i = 0; i < 5; i++)
+      if (mouseX >= xs[i] && mouseX < xs[i] + ws[i]) { edField = i; drawEditorFields(); }
+  } else if (mouseY >= 144 && mouseY < 168) {
+    if (mouseX >= 64 && mouseX < 144) closeClockEditor(true);
+    else if (mouseX >= 176 && mouseX < 256) closeClockEditor(false);
+  }
+}
+
+// Card under the pointer on the current page, or -1
+static int tileAt() {
+  if (mouseY < 28 || mouseY >= 28 + PER_COL * 34 || (mouseY - 28) % 34 >= 30) return -1;
+  int col;
+  if (mouseX >= 4 && mouseX < 158) col = 0;
+  else if (mouseX >= 162 && mouseX < 316) col = 1;
+  else return -1;
+  int idx = pageOf(selected) * PER_PAGE + col * PER_COL + (mouseY - 28) / 34;
+  return (idx < numEntries && !entries[idx].empty) ? idx : -1;
+}
+
+// Pointer moved with no button held. selectIndex() redraws only when the selection changes.
+static void menuHover() {
+  if (mouseY >= 224) {                             // page dots
+    int dot = mouseX - (indicatorX() + 22);
+    if (dot >= 0 && dot / 9 < totalPages() && dot / 9 != pageOf(selected)) showPage(dot / 9);
+  } else {
+    selectIndex(tileAt());
+  }
+}
+
+// Left click boots the card under the pointer. Page dots and "1/2" work too.
+static void menuClick() {
+  if (mouseY >= 224 && mouseX >= indicatorX() - 4) {
+    int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
+    if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
+    else showPage((pageOf(selected) + 1) % totalPages());
+    return;
+  }
+  int idx = tileAt();
+  if (idx < 0) return;
+  selectIndex(idx);
+  manualWake = false;
+  bootSlot(idx);
+}
+
 static void handlePs2() {
   static uint8_t buttons = 0;
+  static uint32_t lastWheel = 0;
   ps2_event_t e;
   while (ps2_poll(&e)) {
     if (e.type == PS2_EV_KEY) { handleKey(e.hid); continue; }
+    uint8_t now = e.buttons;                      // already debounced, includes middle
+    uint8_t pressed = now & ~buttons;             // edge triggered
+    buttons = now;
     mousePresent = true;
     mouseX = constrain(mouseX + e.dx, 0, 319);
     mouseY = constrain(mouseY + e.dy, 0, 239);
-    bool clicked = (e.buttons & 1) && !(buttons & 1);
-    buttons = e.buttons;
-    if (appMode != 0 || editingClock) continue;
-    if (e.wheel) showPage(pageOf(selected) + e.wheel);
-    if (clicked && mouseY >= 224 && mouseX >= indicatorX() - 4) {
-      int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
-      if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
-      else showPage((pageOf(selected) + 1) % totalPages());   // the "1/2" text cycles
+    if (appMode != 0) continue;
+    if (editingClock) { editorMouse(pressed, e.wheel); continue; }
+    if (e.wheel && millis() - lastWheel >= 200) {
+      lastWheel = millis();
+      showPage(pageOf(selected) + e.wheel);
     }
+    if (ui != &canvas) continue;                  // no pointer without PSRAM
+    if (pressed & 0x04) openClockEditor();
+    else if (pressed & 0x02) showPage((pageOf(selected) + 1) % totalPages());
+    else if (pressed & 0x01) menuClick();
+    else if (!now && (e.dx || e.dy)) menuHover();
   }
+}
+
+// Probing lives in ps2.h (only after 2 s of silence).
+// GPIO 5/6 is shared with the Sega pad, so that port is re-probed only if PS/2 was there at boot.
+static void ps2Hotplug() {
+  if (ps2_hotplug(ps2PortB ? 3 : 1)) mousePresent = ps2Mouse();
 }
 
 static void handlePadMenu() {
@@ -1616,11 +1737,13 @@ void setup() {
 void loop() {
   static uint32_t lastStoreGen = 0;
   static time_t lastMinute = 0;
+  static int lastInput = -1;
   int currentPad = pollController();
 
   uint8_t key;
   while (kbQueue && xQueueReceive(kbQueue, &key, 0) == pdTRUE) handleKey(key);
   handlePs2();
+  if (appMode == 0) ps2Hotplug();
   present();
 
   if (appMode == 0) {
@@ -1631,9 +1754,9 @@ void loop() {
     if (minute != lastMinute) { lastMinute = minute; drawHeader(); }
 
     if (!editingClock) {                        // don't paint over the overlay
-      if (currentPad != lastPadType || kbConnected != lastKbConn) {
+      if (currentPad != lastPadType || inputState() != lastInput) {
         lastPadType = currentPad;
-        lastKbConn = kbConnected;
+        lastInput = inputState();
         drawFooter();
       }
       if (storeGen != lastStoreGen) {
@@ -1654,6 +1777,7 @@ void loop() {
     if (currentPad != lastPadType || bleNow != lastBleConn) {
       manualWake = false;
       drawBleScreen(false);
+      present();
     }
 
     if (currentPad == 0) {
@@ -1665,6 +1789,7 @@ void loop() {
       if (screenSleeping) {
         manualWake = true;
         drawBleScreen(true);
+        present();
       } else {
         manualWake = false;
         screenSleeping = true;
