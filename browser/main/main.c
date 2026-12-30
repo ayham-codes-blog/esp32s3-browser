@@ -8,6 +8,7 @@
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -583,6 +584,11 @@ static int read_wifi_txt(char *ssid, char *pass) {
 // ---------- Tablet Setup: temporary open AP + captive portal ----------
 #define AP_NAME "ESP32-Browser-Setup"
 #define AP_IP   "192.168.4.1"
+#define PORTAL_BODY_MAX 2048
+
+// ESP-IDF 5.3 sets these at build time, not in httpd_config_t. Phones exceed the 512-byte default (HTTP 431).
+_Static_assert(CONFIG_HTTPD_MAX_REQ_HDR_LEN >= 4096, "add CONFIG_HTTPD_MAX_REQ_HDR_LEN=4096 to sdkconfig.defaults");
+_Static_assert(CONFIG_HTTPD_MAX_URI_LEN >= 1024, "add CONFIG_HTTPD_MAX_URI_LEN=1024 to sdkconfig.defaults");
 
 static char (*portal_nets)[33];
 static int portal_count;
@@ -600,11 +606,12 @@ static int unnamed_ssid(const char *s) {
 
 // Name for the 6x8 LCD font, which only has ASCII
 static const char *ssid_label(const char *s) {
+    if (unnamed_ssid(s)) return "[Hidden Network]";
     for (const char *p = s; *p; p++) {
         unsigned char c = (unsigned char)*p;
         if (c > ' ' && c < 0x7F && c != '?') return s;
     }
-    return "[Hidden Network]";
+    return "[Non-ASCII name]";                          // still selectable and connectable
 }
 
 static void send_escaped(httpd_req_t *req, const char *s) {
@@ -676,14 +683,15 @@ static int form_value(const char *body, char key, char *out, size_t cap) {
 }
 
 static esp_err_t portal_post(httpd_req_t *req) {
-    char body[512];
-    size_t got = 0, len = req->content_len;
-    if (!len || len >= sizeof(body)) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad form");
-    for (int tries = 0; got < len;) {
-        int r = httpd_req_recv(req, body + got, len - got);
+    static char body[PORTAL_BODY_MAX];                  // only the single server task uses it
+    size_t got = 0, remaining = req->content_len;
+    if (!remaining || remaining >= sizeof(body)) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad form");
+    for (int tries = 0; remaining > 0;) {
+        int r = httpd_req_recv(req, body + got, remaining);
         if (r == HTTPD_SOCK_ERR_TIMEOUT && ++tries < 3) continue;
-        if (r <= 0) return ESP_FAIL;
+        if (r <= 0) { memset(body, 0, sizeof(body)); return ESP_FAIL; }
         got += r;
+        remaining -= r;
     }
     body[got] = 0;
     char s[33], p[64];
@@ -729,11 +737,32 @@ static void button_box(int x, int y, int w, const char *label, int focused) {
 
 static int hit(int x, int y, int w) { return mx >= x && mx < x + w && my >= y && my < y + 16; }
 
+static volatile int ap_joined;
+static void on_sta_join(void *arg, esp_event_base_t base, int32_t id, void *data) { ap_joined = 1; }
+
+static void draw_setup_screen(const char *key) {
+    char line[20];
+    snprintf(line, sizeof(line), "Key: %s", key);
+    lcd_clip(0, LCD_H);
+    lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
+    button_box(160, 1, 56, "[Back]", 0);
+    button_box(220, 1, 98, "[Exit to Menu]", 0);
+    lcd_text(8, 22, "Tablet Setup", 51, 0xFFFF, 2, ST_BOLD);
+    lcd_text(8, 56, "AP: " AP_NAME, 51, 0xFFFF, 2, 0);
+    lcd_text(8, 86, line, 51, RGB565(255, 180, 0), 2, ST_BOLD);
+    lcd_text(8, 116, "http://" AP_IP, 51, 0xFFFF, 2, 0);
+    lcd_text(8, 150, "Join the AP with the key, then open the URL.", 51, GREY, 1, 0);
+    lcd_text(8, 168, "Wrong password? Forget the network, rejoin.", 51, GREY, 1, 0);
+    lcd_text(8, 200, "Esc/Back cancels (auto-off after 5 min)", 51, GREY, 1, 0);
+    lcd_text(8, 224, "F12 or BOOT button: menu", 51, GREY, 1, 0);
+    draw_tick(292, 22);
+}
+
 // Returns 1 with ssid/pass filled, 0 on Esc/Back, timeout or error. Leaves Wi-Fi in STA mode.
 static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     static esp_netif_t *ap;
     httpd_handle_t srv = NULL;
-    int sock = -1, result = 0;
+    int sock = -1, result = 0, repainted = 0;
     portal_nets = nets;
     portal_count = count;
     portal_done = 0;
@@ -745,15 +774,27 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     wc.ap.ssid_len = strlen(AP_NAME);
     wc.ap.channel = 1;
     wc.ap.max_connection = 2;
-    wc.ap.authmode = WIFI_AUTH_OPEN;
+    wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    char key[9];                                        // new for every session, RAM only
+    snprintf(key, sizeof(key), "%08u", (unsigned)(esp_random() % 100000000u));
+    memcpy(wc.ap.password, key, sizeof(key));
+
+    static esp_event_handler_instance_t join_handler;
+    if (!join_handler && !ok_or_show("AP join handler", esp_event_handler_instance_register(
+            WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, on_sta_join, NULL, &join_handler))) return 0;
 
     esp_wifi_disconnect();
+    esp_wifi_stop();                                    // so the AP never comes up with an old or open config
     if (!ap) ap = esp_netif_create_default_wifi_ap();
     if (!ap) { ok_or_show("AP netif", ESP_FAIL); goto out; }
     if (!ok_or_show("Wi-Fi storage", esp_wifi_set_storage(WIFI_STORAGE_RAM)) ||
         !ok_or_show("Wi-Fi AP mode", esp_wifi_set_mode(WIFI_MODE_AP)) ||
         !ok_or_show("Wi-Fi AP config", esp_wifi_set_config(WIFI_IF_AP, &wc)) ||
         !ok_or_show("Wi-Fi AP start", esp_wifi_start())) goto out;
+    draw_setup_screen(key);
+    lcd_recover();                                      // the AP just powered the radio
+    show();
+    ap_joined = 0;
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.uri_match_fn = httpd_uri_match_wildcard;
@@ -775,18 +816,6 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
         goto out;
     }
 
-    lcd_recover();                                      // the AP just powered the radio
-    lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
-    lcd_text(8, 20, "Tablet Setup", 51, 0xFFFF, 2, ST_BOLD);
-    lcd_text(8, 66, "1. Join Wi-Fi: " AP_NAME, 51, 0xFFFF, 1, 0);
-    lcd_text(8, 86, "2. Open http://" AP_IP, 51, 0xFFFF, 1, 0);
-    lcd_text(8, 120, "This setup network is open: the password", 51, GREY, 1, 0);
-    lcd_text(8, 134, "you send is not encrypted.", 51, GREY, 1, 0);
-    lcd_text(8, 200, "Esc/Back cancels (auto-off after 5 min)", 51, GREY, 1, 0);
-    lcd_text(8, 224, "F12 or BOOT button: menu", 51, GREY, 1, 0);
-    button_box(160, 1, 56, "[Back]", 0);
-    button_box(220, 1, 98, "[Exit to Menu]", 0);
-    show();
     buttons = 0;
 
     int64_t end = esp_timer_get_time() + 300 * 1000000LL;
@@ -806,6 +835,12 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
             if (e.hid == 0x29) cancel = 1;
         }
         if (cancel) break;
+        if (ap_joined && !repainted) {                  // first tablet joined
+            repainted = 1;
+            draw_setup_screen(key);
+            lcd_recover();
+            show();
+        }
         heartbeat(292, 22);
         boot_button_poll();
         if (hotplug()) show();
@@ -857,7 +892,8 @@ static int scan_collect(char (*nets)[33], int max) {
     for (int i = 0; i < count && n < max; i++) {
         const char *name = (const char *)rec[i].ssid;
         int dup = 0;
-        for (int j = 0; j < n; j++) dup |= !strcmp(nets[j], name);
+        // records arrive strongest first, so the first one kept is the strongest
+        for (int j = 0; j < n; j++) dup |= !strcmp(nets[j], name) || (unnamed_ssid(nets[j]) && unnamed_ssid(name));
         if (!dup) snprintf(nets[n++], 33, "%s", name);
     }
     free(rec);
