@@ -1,4 +1,5 @@
 // browser/main/main.c
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +83,7 @@ static void draw_tick(int x, int y) {
     lcd_text(x, y, s, 4, RGB565(0, 255, 120), 1, 0);
 }
 
-// Call from every UI loop. Every 500 ms: count, wake the panel, repaint. Also logged to serial.
+// Call from every UI loop. Every 500 ms: count and repaint. Also logged to serial.
 static void heartbeat(int x, int y) {
     static int64_t next;
     int64_t now = esp_timer_get_time();
@@ -90,7 +91,6 @@ static void heartbeat(int x, int y) {
     next = now + 500000;
     tick++;
     printf("tick %u\n", tick);
-    lcd_wake();
     lcd_clip(0, LCD_H);
     draw_tick(x, y);
     show();
@@ -524,6 +524,23 @@ static int mouse_event(const ps2_event_t *e) {
     return pressed;
 }
 
+// Drains the PS/2 queue, folding motion into one pointer update, and stops at the next key, button
+// press or release. Returns 1 with that event in *e; *moved is set if the pointer moved.
+static int next_action(ps2_event_t *e, int *pressed, int *moved) {
+    while (ps2_poll(e)) {
+        *pressed = 0;
+        if (e->type != PS2_EV_MOUSE) return 1;
+        int held = buttons;
+        *pressed = mouse_event(e);
+        if (e->dx || e->dy) *moved = 1;
+        if (*pressed || (held & ~buttons)) return 1;
+    }
+    return 0;
+}
+
+// Middle click: full panel reset and repaint, for RF glitches
+static void repaint(void) { lcd_recover(); show(); }
+
 // ---------- PS/2 hot-plug ----------
 static int ps2_has(int kind) { return ps2_ports[0].kind == kind || ps2_ports[1].kind == kind; }
 
@@ -737,6 +754,15 @@ static void button_box(int x, int y, int w, const char *label, int focused) {
 
 static int hit(int x, int y, int w) { return mx >= x && mx < x + w && my >= y && my < y + 16; }
 
+// Why Tablet Setup ended; shown on the login screen
+static char setup_note[100];
+
+static int setup_ok(const char *fn, esp_err_t err) {
+    if (err == ESP_OK) return 1;
+    snprintf(setup_note, sizeof(setup_note), "%s: %s", fn, esp_err_to_name(err));
+    return ok_or_show(fn, err);
+}
+
 static volatile int ap_joined;
 static void on_sta_join(void *arg, esp_event_base_t base, int32_t id, void *data) { ap_joined = 1; }
 
@@ -745,7 +771,7 @@ static void draw_setup_screen(const char *key) {
     snprintf(line, sizeof(line), "Key: %s", key);
     lcd_clip(0, LCD_H);
     lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
-    button_box(160, 1, 56, "[Back]", 0);
+    button_box(8, 1, 56, "[Cancel]", 0);       // clear of the [Tablet Setup] button
     button_box(220, 1, 98, "[Exit to Menu]", 0);
     lcd_text(8, 22, "Tablet Setup", 51, 0xFFFF, 2, ST_BOLD);
     lcd_text(8, 56, "AP: " AP_NAME, 51, 0xFFFF, 2, 0);
@@ -753,12 +779,12 @@ static void draw_setup_screen(const char *key) {
     lcd_text(8, 116, "http://" AP_IP, 51, 0xFFFF, 2, 0);
     lcd_text(8, 150, "Join the AP with the key, then open the URL.", 51, GREY, 1, 0);
     lcd_text(8, 168, "Wrong password? Forget the network, rejoin.", 51, GREY, 1, 0);
-    lcd_text(8, 200, "Esc/Back cancels (auto-off after 5 min)", 51, GREY, 1, 0);
+    lcd_text(8, 200, "Esc/Right-click cancels (off after 5 min)", 51, GREY, 1, 0);
     lcd_text(8, 224, "F12 or BOOT button: menu", 51, GREY, 1, 0);
     draw_tick(292, 22);
 }
 
-// Returns 1 with ssid/pass filled, 0 on Esc/Back, timeout or error. Leaves Wi-Fi in STA mode.
+// Returns 1 with ssid/pass filled, 0 on cancel, timeout or error. Leaves Wi-Fi in STA mode.
 static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     static esp_netif_t *ap;
     httpd_handle_t srv = NULL;
@@ -766,6 +792,7 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     portal_nets = nets;
     portal_count = count;
     portal_done = 0;
+    setup_note[0] = 0;
     message("Starting setup network...", AP_NAME);
 
     wifi_config_t wc;
@@ -780,17 +807,23 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     memcpy(wc.ap.password, key, sizeof(key));
 
     static esp_event_handler_instance_t join_handler;
-    if (!join_handler && !ok_or_show("AP join handler", esp_event_handler_instance_register(
+    if (!join_handler && !setup_ok("esp_event_handler_instance_register", esp_event_handler_instance_register(
             WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, on_sta_join, NULL, &join_handler))) return 0;
 
     esp_wifi_disconnect();
-    esp_wifi_stop();                                    // so the AP never comes up with an old or open config
+    // stop first, so the AP never comes up with an old or open config
+    if (!setup_ok("esp_wifi_stop", esp_wifi_stop())) goto out;
     if (!ap) ap = esp_netif_create_default_wifi_ap();
-    if (!ap) { ok_or_show("AP netif", ESP_FAIL); goto out; }
-    if (!ok_or_show("Wi-Fi storage", esp_wifi_set_storage(WIFI_STORAGE_RAM)) ||
-        !ok_or_show("Wi-Fi AP mode", esp_wifi_set_mode(WIFI_MODE_AP)) ||
-        !ok_or_show("Wi-Fi AP config", esp_wifi_set_config(WIFI_IF_AP, &wc)) ||
-        !ok_or_show("Wi-Fi AP start", esp_wifi_start())) goto out;
+    if (!ap) {
+        snprintf(setup_note, sizeof(setup_note), "esp_netif_create_default_wifi_ap returned NULL");
+        message("Tablet Setup failed", setup_note);
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        goto out;
+    }
+    if (!setup_ok("esp_wifi_set_storage", esp_wifi_set_storage(WIFI_STORAGE_RAM)) ||
+        !setup_ok("esp_wifi_set_mode", esp_wifi_set_mode(WIFI_MODE_AP)) ||
+        !setup_ok("esp_wifi_set_config", esp_wifi_set_config(WIFI_IF_AP, &wc)) ||
+        !setup_ok("esp_wifi_start", esp_wifi_start())) goto out;
     draw_setup_screen(key);
     lcd_recover();                                      // the AP just powered the radio
     show();
@@ -800,11 +833,11 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.lru_purge_enable = true;
     cfg.stack_size = 8192;
-    if (!ok_or_show("Portal server", httpd_start(&srv, &cfg))) goto out;
+    if (!setup_ok("httpd_start", httpd_start(&srv, &cfg))) goto out;
     const httpd_uri_t get = { .uri = "/*", .method = HTTP_GET, .handler = portal_get };
     const httpd_uri_t post = { .uri = "/save", .method = HTTP_POST, .handler = portal_post };
-    httpd_register_uri_handler(srv, &get);
-    httpd_register_uri_handler(srv, &post);
+    if (!setup_ok("httpd_register_uri_handler", httpd_register_uri_handler(srv, &get)) ||
+        !setup_ok("httpd_register_uri_handler", httpd_register_uri_handler(srv, &post))) goto out;
 
     sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     struct sockaddr_in addr;
@@ -812,28 +845,43 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(53);
     if (sock < 0 || bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ok_or_show("Portal DNS", ESP_FAIL);
+        snprintf(setup_note, sizeof(setup_note), "DNS %s failed: errno %d", sock < 0 ? "socket" : "bind", errno);
+        message("Tablet Setup failed", setup_note);
+        vTaskDelay(pdMS_TO_TICKS(3000));
         goto out;
     }
 
-    buttons = 0;
+    // Drop whatever queued during start-up (including the opening click). `buttons` keeps the real
+    // state, so a button that is still held does not count as a new press.
+    ps2_event_t e;
+    while (ps2_poll(&e)) {
+        if (e.type == PS2_EV_MOUSE) mouse_event(&e);
+        else if (e.hid == 0x45) exit_to_menu();
+    }
+    show();
 
-    int64_t end = esp_timer_get_time() + 300 * 1000000LL;
+    int64_t entered = esp_timer_get_time(), end = entered + 300 * 1000000LL;
+    int armed = 0;                                      // button the left press started in: 1 Cancel, 2 Exit
+    int cancel = 0;
     while (!portal_done && esp_timer_get_time() < end) {
-        ps2_event_t e;
-        int cancel = 0;
-        while (ps2_poll(&e)) {
-            if (e.type == PS2_EV_MOUSE) {
-                if (mouse_event(&e) & 1) {
-                    if (hit(220, 1, 98)) exit_to_menu();
-                    if (hit(160, 1, 56)) cancel = 1;
-                }
-                show();
+        int pressed, moved = 0;
+        while (!cancel && next_action(&e, &pressed, &moved)) {
+            if (e.type == PS2_EV_KEY) {
+                if (e.hid == 0x45) exit_to_menu();
+                if (e.hid == 0x29) cancel = 1;
                 continue;
             }
-            if (e.hid == 0x45) exit_to_menu();
-            if (e.hid == 0x29) cancel = 1;
+            if (pressed & 4) repaint();
+            if (esp_timer_get_time() - entered < 600000) continue;      // mouse buttons settle first
+            if (pressed & 2) cancel = 1;
+            if (pressed & 1) armed = hit(8, 1, 56) ? 1 : hit(220, 1, 98) ? 2 : 0;
+            if (armed && !(buttons & 1)) {              // released
+                if (armed == 1 && hit(8, 1, 56)) cancel = 1;
+                if (armed == 2 && hit(220, 1, 98)) exit_to_menu();
+                armed = 0;
+            }
         }
+        if (moved) show();
         if (cancel) break;
         if (ap_joined && !repainted) {                  // first tablet joined
             repainted = 1;
@@ -845,8 +893,9 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
         boot_button_poll();
         if (hotplug()) show();
         dns_poll(sock);
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
+    snprintf(setup_note, sizeof(setup_note), "Tablet Setup %s", cancel ? "cancelled" : "timed out");
     if (portal_done) {
         vTaskDelay(pdMS_TO_TICKS(1500));                // let the reply reach the tablet
         strcpy(ssid, portal_ssid);
@@ -857,7 +906,9 @@ out:
     if (sock >= 0) close(sock);
     if (srv) httpd_stop(srv);
     memset(portal_pass, 0, sizeof(portal_pass));
-    esp_wifi_set_mode(WIFI_MODE_STA);                   // AP off
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);   // AP off
+    if (err != ESP_OK) setup_ok("esp_wifi_set_mode", err);
+    lcd_recover();                                      // mode change
     return result;
 }
 
@@ -929,6 +980,7 @@ static void wifi_login(void) {
         int connect = 0, tablet = 0, pick = 0;
         if (auto_try) { auto_try = 0; rescan = 0; connect = 1; }
 
+        if (rescan && scanning) rescan = 0;             // one is already running
         if (rescan) {
             rescan = n = sel = top = 0;
             scanning = scan_start();
@@ -954,11 +1006,13 @@ static void wifi_login(void) {
         if (hotplug()) redraw = 1;
 
         ps2_event_t e;
-        if (!connect && ps2_poll(&e)) {
+        int pressed = 0, moved = 0;
+        int got = !connect && next_action(&e, &pressed, &moved);
+        if (got) {
             if (e.type == PS2_EV_MOUSE) {
-                if (!(mouse_event(&e) & 1)) {
-                    show();
-                } else {
+                if (pressed & 4) repaint();
+                if (pressed & 2) { rescan = 1; note = ""; redraw = 1; }
+                if (pressed & 1) {
                     redraw = 1;
                     if (hit(92, 1, 124)) tablet = 1;
                     else if (hit(220, 1, 98)) exit_to_menu();
@@ -989,9 +1043,9 @@ static void wifi_login(void) {
                 else if (f == F_LIST && e.hid == 0x52 && sel > 0) sel--;
                 else if (f == F_LIST && e.hid == 0x51 && sel < n - 1) sel++;
             }
-        } else if (!connect && !redraw) {
-            vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
         }
+        if (moved && !redraw) show();                   // pointer only: nothing else changed
+        if (!got && !connect && !redraw) vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
 
         if (pick) {
             if (unnamed_ssid(nets[sel])) {
@@ -1012,12 +1066,13 @@ static void wifi_login(void) {
             scanning = 0;
         }
         if (tablet) {
+            portal_used = 1;                            // no idle exit during or after setup
             if (tablet_setup(nets, n, ssid, pass)) {
-                portal_used = connect = 1;
+                connect = 1;
                 ssid_c = strlen(ssid);
                 pass_c = strlen(pass);
-            } else note = "Tablet Setup closed";
-            buttons = 0;
+                note = "";
+            } else note = setup_note;
             redraw = 1;
         }
         if (connect) {
@@ -1060,6 +1115,7 @@ static void wifi_login(void) {
         button_box(8, 176, 150, "Connect (Enter)", f == F_CONNECT);
         button_box(166, 176, 100, "Rescan (F5)", f == F_RESCAN);
         lcd_text(8, 196, note, 51, RGB565(255, 180, 0), 1, 0);
+        if (strlen(note) > 51) lcd_text(8, 210, note + 51, 51, RGB565(255, 180, 0), 1, 0);
         if (countdown > 0) {
             char line[40];
             snprintf(line, sizeof(line), "Returning to menu in %ds", countdown);
@@ -1113,7 +1169,6 @@ static void browser_task(void *arg) {
     wifi_login();
     show_home();
 
-    buttons = 0;
     for (;;) {
         ps2_event_t e;
         int moved = 0;
@@ -1123,6 +1178,7 @@ static void browser_task(void *arg) {
             if (e.wheel) scroll_by(e.wheel * 36);
             if (pressed & 1) click();
             if (pressed & 2) back();
+            if (pressed & 4) repaint();
             moved = 1;
         }
         boot_button_poll();
