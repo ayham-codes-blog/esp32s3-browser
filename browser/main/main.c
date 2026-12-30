@@ -71,6 +71,30 @@ static int reveal;                          // F1: show password characters
 static void draw(void);
 static void show(void) { lcd_present(have_mouse ? mx : -1, my); }
 
+// ---------- heartbeat ----------
+static unsigned tick;
+
+static void draw_tick(int x, int y) {
+    char s[8];
+    snprintf(s, sizeof(s), "t%03u", tick % 1000u);
+    lcd_fill(x, y, 24, 12, RGB565(20, 30, 50));
+    lcd_text(x, y, s, 4, RGB565(0, 255, 120), 1, 0);
+}
+
+// Call from every UI loop. Every 500 ms: count, wake the panel, repaint. Also logged to serial.
+static void heartbeat(int x, int y) {
+    static int64_t next;
+    int64_t now = esp_timer_get_time();
+    if (now < next) return;
+    next = now + 500000;
+    tick++;
+    printf("tick %u\n", tick);
+    lcd_wake();
+    lcd_clip(0, LCD_H);
+    draw_tick(x, y);
+    show();
+}
+
 // ---------- leaving the app ----------
 #define BOOT_BTN GPIO_NUM_0
 #define IDLE_EXIT_S 15
@@ -384,13 +408,14 @@ static void draw(void) {
     uint16_t fg = editing_bar ? 0 : 0xFFFF;
     lcd_text(3, 2, "<", 1, fg, 1, ST_BOLD);
     const char *s = editing_bar ? bar : status[0] ? status : cur[0] ? cur : "Start page";
-    int room = 44;
+    int room = 40;
     int from = editing_bar && (int)bar_c > room - 1 ? (int)bar_c - room + 1 : 0;
     lcd_text(16, 2, s + from, room, fg, 1, 0);
     if (editing_bar) lcd_fill(16 + ((int)bar_c - from) * 6, 3, 1, 10, 0);
     if (proxy_on) lcd_text(286, 2, "P", 1, RGB565(255, 180, 0), 1, ST_BOLD);
     lcd_fill(LCD_W - 22, 0, 22, BAR_H, RGB565(150, 40, 40));        // exit to menu
     lcd_text(LCD_W - 14, 2, "X", 1, 0xFFFF, 1, ST_BOLD);
+    draw_tick(258, 2);
     lcd_clip(0, LCD_H);
 }
 
@@ -750,6 +775,7 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
         goto out;
     }
 
+    lcd_recover();                                      // the AP just powered the radio
     lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
     lcd_text(8, 20, "Tablet Setup", 51, 0xFFFF, 2, ST_BOLD);
     lcd_text(8, 66, "1. Join Wi-Fi: " AP_NAME, 51, 0xFFFF, 1, 0);
@@ -780,6 +806,7 @@ static int tablet_setup(char (*nets)[33], int count, char *ssid, char *pass) {
             if (e.hid == 0x29) cancel = 1;
         }
         if (cancel) break;
+        heartbeat(292, 22);
         boot_button_poll();
         if (hotplug()) show();
         dns_poll(sock);
@@ -869,6 +896,7 @@ static void wifi_login(void) {
         if (rescan) {
             rescan = n = sel = top = 0;
             scanning = scan_start();
+            lcd_recover();                              // the radio just powered up
             scan_end = esp_timer_get_time() + 10 * 1000000LL;
             if (!scanning) note = "Scan failed: F5 retries";
             redraw = 1;
@@ -877,12 +905,14 @@ static void wifi_login(void) {
             if (!scan_done) esp_wifi_scan_stop();
             n = scan_collect(nets, MAX_NETS);
             scanning = 0;
+            lcd_recover();                              // scan bursts are over
             sel = top = 0;
             if (n && f == F_SSID && !ssid[0]) f = F_LIST;
             redraw = 1;
         }
 
         boot_button_poll();
+        heartbeat(292, 22);
         int left = portal_used ? -1 : idle_countdown();
         if (left != countdown) { countdown = left; redraw = 1; }
         if (hotplug()) redraw = 1;
@@ -960,7 +990,9 @@ static void wifi_login(void) {
             else if (pass[0] && strlen(pass) < 8) { note = "Password: 8+ characters, or empty if open"; f = F_PASS; }
             else {
                 message("Connecting...", ssid_label(ssid));
-                if (net_connect(ssid, pass)) break;
+                int joined = net_connect(ssid, pass);
+                lcd_recover();
+                if (joined) break;
                 note = "Connection failed. Check and try again";
                 f = F_PASS;
             }
@@ -998,6 +1030,7 @@ static void wifi_login(void) {
             lcd_text(8, 210, line, 51, 0xFFFF, 1, ST_BOLD);
         }
         lcd_text(8, 224, "Tab focus  F1 show  F12/BOOT menu", 51, GREY, 1, 0);
+        draw_tick(292, 22);
         show();
     }
     if (scanning) esp_wifi_scan_stop();
@@ -1039,6 +1072,7 @@ static void browser_task(void *arg) {
 
     step(3);
     net_init();
+    lcd_recover();
     step(4);
     wifi_login();
     show_home();
@@ -1059,6 +1093,7 @@ static void browser_task(void *arg) {
         if (hotplug()) moved = 1;
         if (dirty) { dirty = 0; draw(); show(); }
         else if (moved) show();
+        heartbeat(258, 2);
         vTaskDelay(pdMS_TO_TICKS(15));
     }
 }

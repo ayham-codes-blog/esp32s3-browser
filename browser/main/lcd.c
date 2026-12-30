@@ -42,18 +42,30 @@ void lcd_init(void) {
     fb = heap_caps_calloc(LCD_W * LCD_H, 2, MALLOC_CAP_SPIRAM);
     line = heap_caps_malloc(LCD_W * LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 
-    gpio_set_level(PIN_LCD_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(PIN_LCD_RST, 1); vTaskDelay(pdMS_TO_TICKS(150));
-    cmd(0x01, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
-    cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
+    lcd_recover();
+}
+
+// Safe on a running panel: these only restate the current settings
+void lcd_wake(void) {
+    cmd(0x11, NULL, 0);                                         // sleep out
+    vTaskDelay(pdMS_TO_TICKS(10) + 1);
     cmd(0x3A, (const uint8_t[]){ 0x55 }, 1);                    // RGB565
 #if CONFIG_BROWSER_LCD_FLIP
     cmd(0x36, (const uint8_t[]){ 0xE8 }, 1);
 #else
     cmd(0x36, (const uint8_t[]){ 0x28 }, 1);                    // landscape, BGR
 #endif
-    cmd(0x29, NULL, 0);
-    lcd_present(-1, -1);
+    cmd(0x29, NULL, 0);                                         // display on
+}
+
+void lcd_recover(void) {
+    gpio_set_level(PIN_LCD_BL, 0);
+    gpio_set_level(PIN_LCD_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(PIN_LCD_RST, 1); vTaskDelay(pdMS_TO_TICKS(150));
+    cmd(0x01, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
+    cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
+    lcd_wake();
+    lcd_present(-1, -1);                                        // framebuffer survives the reset
     gpio_set_level(PIN_LCD_BL, 1);
 }
 

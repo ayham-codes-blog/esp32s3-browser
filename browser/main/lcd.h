@@ -6,6 +6,8 @@
 #define ST_ITALIC    2
 #define ST_UNDERLINE 4
 void lcd_init(void);
+void lcd_wake(void);        // no flicker: restores a panel that reset itself (white screen)
+void lcd_recover(void);     // full panel reset + repaint; dark for about 0.5 s
 void lcd_clip(int y0, int y1);
 void lcd_fill(int x, int y, int w, int h, uint16_t c);
 void lcd_frame(int x, int y, int w, int h, uint16_t c);
