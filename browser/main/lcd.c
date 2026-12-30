@@ -11,9 +11,12 @@
 #include "lcd.h"
 
 #define LINES 16
+#define CUR_W 8
+#define CUR_H 11
 static spi_device_handle_t spi;
 static uint16_t *fb, *line;
 static int clip0 = 0, clip1 = LCD_H;
+static int cur_x = -1, cur_y = -1;           // pointer position on the panel
 
 static void tx(int dc, const void *d, int n) {
     spi_transaction_t t = { .length = (size_t)n * 8, .tx_buffer = d };
@@ -60,12 +63,11 @@ void lcd_wake(void) {
 
 void lcd_recover(void) {
     gpio_set_level(PIN_LCD_BL, 0);
-    gpio_set_level(PIN_LCD_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(PIN_LCD_RST, 1); vTaskDelay(pdMS_TO_TICKS(150));
-    cmd(0x01, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
-    cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
-    lcd_wake();
-    lcd_present(-1, -1);                                        // framebuffer survives the reset
+    gpio_set_level(PIN_LCD_RST, 0); vTaskDelay(pdMS_TO_TICKS(20) + 1);
+    gpio_set_level(PIN_LCD_RST, 1); vTaskDelay(pdMS_TO_TICKS(120) + 1);
+    cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(120) + 1);    // sleep out
+    lcd_wake();                                                 // format, orientation, display on
+    lcd_present(cur_x, cur_y);                                  // framebuffer survives the reset
     gpio_set_level(PIN_LCD_BL, 1);
 }
 
@@ -114,22 +116,43 @@ void lcd_blit(int x, int y, int w, int h, const uint16_t *src) {
     }
 }
 
-void lcd_present(int cx, int cy) {
-    static const uint8_t cols[4] = { 0, 0, (LCD_W - 1) >> 8, (LCD_W - 1) & 255 };
-    static const uint8_t rows[4] = { 0, 0, (LCD_H - 1) >> 8, (LCD_H - 1) & 255 };
+static uint16_t shown(int x, int y) {                  // framebuffer with the arrow pointer on top
+    int dx = x - cur_x, dy = y - cur_y;
+    if (cur_x >= 0 && dy >= 0 && dy < CUR_H && dx >= 0 && dx <= (dy < 8 ? dy : 10 - dy))
+        return (dx == 0 || dx == dy || dy == 10 || (dy >= 8 && dx == 10 - dy)) ? 0x0000 : 0xFFFF;
+    return fb[y * LCD_W + x];
+}
+
+void lcd_flush_rect(int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > LCD_W - x) w = LCD_W - x;
+    if (h > LCD_H - y) h = LCD_H - y;
+    if (w <= 0 || h <= 0) return;
+    int x1 = x + w - 1, y1 = y + h - 1;
+    const uint8_t cols[4] = { x >> 8, x & 255, x1 >> 8, x1 & 255 };
+    const uint8_t rows[4] = { y >> 8, y & 255, y1 >> 8, y1 & 255 };
     cmd(0x2A, cols, 4);
     cmd(0x2B, rows, 4);
     cmd(0x2C, NULL, 0);
-    for (int y = 0; y < LCD_H; y += LINES) {
-        for (int j = 0; j < LINES; j++) {
-            for (int x = 0; x < LCD_W; x++) {
-                uint16_t c = fb[(y + j) * LCD_W + x];
-                int dx = x - cx, dy = y + j - cy;            // small arrow pointer
-                if (cx >= 0 && dy >= 0 && dy < 11 && dx >= 0 && dx <= (dy < 8 ? dy : 10 - dy))
-                    c = (dx == 0 || dx == dy || dy == 10 || (dy >= 8 && dx == 10 - dy)) ? 0x0000 : 0xFFFF;
-                line[j * LCD_W + x] = __builtin_bswap16(c);
-            }
-        }
-        tx(1, line, LCD_W * LINES * 2);
+    int n = 0;
+    for (int j = y; j <= y1; j++) {
+        for (int i = x; i <= x1; i++) line[n++] = __builtin_bswap16(shown(i, j));
+        if (n + w > LCD_W * LINES || j == y1) { tx(1, line, n * 2); n = 0; }
     }
+}
+
+void lcd_present(int cx, int cy) {
+    cur_x = cx;
+    cur_y = cy;
+    lcd_flush_rect(0, 0, LCD_W, LCD_H);
+}
+
+void lcd_cursor(int cx, int cy) {
+    if (cx == cur_x && (cx < 0 || cy == cur_y)) return;
+    int ox = cur_x, oy = cur_y;
+    cur_x = cx;                                                 // set first: the old box is restored clean
+    cur_y = cy;
+    if (ox >= 0) lcd_flush_rect(ox, oy, CUR_W, CUR_H);
+    if (cx >= 0) lcd_flush_rect(cx, cy, CUR_W, CUR_H);
 }
