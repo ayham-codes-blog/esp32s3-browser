@@ -21,4 +21,5 @@ idf_component_register(
         sdmmc
         vfs
 )
-target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation -Wno-restrict)
+
