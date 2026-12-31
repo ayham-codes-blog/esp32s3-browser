@@ -2136,7 +2136,7 @@ static void browser_loop(void) {
             if (e.dx || e.dy) moved = 1;
         }
         boot_button_poll();
-        if (hotplug()) moved = 1;
+        if (hotplug()) { moved = 1; sb_grab = -1; dirty |= D_VIEW; }   // no drag survives an unplug
         if (loader_poll(&result)) finish_load(&result);
         if (moved) move_pointer();          // once, after the queue is drained; later flushes include it
         if (moved) update_hover();

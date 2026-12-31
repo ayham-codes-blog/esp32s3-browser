@@ -42,6 +42,7 @@ typedef struct {
     uint32_t btn_ms;
     int8_t wheel_dir;                   // direction of the previous packet's wheel delta, 0 if none
     uint32_t wheel_ms;
+    uint8_t shifted;                    // times in a row a 4-byte packet turned out to be 3 bytes
     uint32_t rx_ms, pkt_ms, check_ms, due_ms, low_ms;
     uint8_t low_n;                      // consecutive checks that found the clock low
     volatile uint32_t qms[256];          // arrival time of each queued byte
@@ -136,11 +137,12 @@ static int ps2_setup_mouse(ps2_port_t *p) {
     if (!ps2_send(p, 0xFF) || !ps2_expect(p, 0xAA, 900)) return 0;
     ps2_expect(p, 0x00, 100);
     static const uint8_t knock[3] = { 200, 100, 80 };
-    int ok = 1;
-    for (int i = 0; i < 3; i++) ok = ok && ps2_send(p, 0xF3) && ps2_send(p, knock[i]);
+    for (int i = 0; i < 3; i++) if (ps2_send(p, 0xF3)) ps2_send(p, knock[i]);
     if (!ps2_send(p, 0xF2)) return 0;
     int id = ps2_read(p, 50);
-    p->id = (ok && (id == 3 || id == 4)) ? (uint8_t)id : 0;
+    if (id < 0 && ps2_send(p, 0xF2)) id = ps2_read(p, 50);
+    // What the mouse reports decides the packet size, even if one knock ACK was lost
+    p->id = (id == 3 || id == 4) ? (uint8_t)id : 0;
     p->packet_len = p->id ? 4 : 3;
     ps2_send(p, 0xF3);
     ps2_send(p, 100);
@@ -149,6 +151,7 @@ static int ps2_setup_mouse(ps2_port_t *p) {
     p->pkt_n = p->misses = p->last_byte = 0;
     p->btn = p->btn_cand = 0;
     p->wheel_dir = 0;
+    p->shifted = 0;
     p->rx_ms = ps2_now();
     p->kind = PS2_MOUSE;
     return 1;
@@ -231,10 +234,11 @@ static void ps2_service(ps2_port_t *p) {
         p->check_ms = now;
         if (gpio_get_level(p->clk) && ps2_send(p, 0xF2)) {
             int id = ps2_read(p, 50);
-            p->misses = 0;
-            // A replugged mouse forgets the wheel mode and reporting; a keyboard answers 0xAB
-            if (id >= 0 && id != p->id) ps2_forget(p);
-            else if (p->id == 0) ps2_send(p, 0xF4);
+            p->pkt_n = p->last_byte = 0;
+            // A replugged mouse forgets the wheel mode and reporting; a keyboard answers 0xAB.
+            // Anything else may be a movement byte that crossed the reply: ask again next time
+            if (id == p->id) { p->misses = 0; if (p->id == 0) ps2_send(p, 0xF4); }
+            else if (id == 0 || id == 3 || id == 4 || id == 0xAB || ++p->misses >= 2) ps2_forget(p);
         } else if (++p->misses >= 2) {
             ps2_forget(p);
         }
@@ -331,40 +335,53 @@ static int ps2_poll(ps2_event_t *e) {
                 if (ps2_decode_key(p, (uint8_t)b, e)) { ps2_input_count++; return 1; }
                 continue;
             }
-            if (p->pkt_n && p->rx_ms - p->pkt_ms > PS2_GAP_MS) p->pkt_n = 0;   // stale partial packet
+            if (p->pkt_n && p->rx_ms - p->pkt_ms > PS2_GAP_MS) {               // stale partial packet
+                // Exactly 3 bytes, again and again: this mouse does not send a wheel byte
+                if (p->pkt_n == 3 && p->packet_len == 4 && ++p->shifted >= 3) p->packet_len = 3;
+                p->pkt_n = 0;
+            }
             uint8_t prev = p->last_byte;
             p->last_byte = (uint8_t)b;
             p->pkt_ms = p->rx_ms;
             if (p->pkt_n == 0) {
                 if (prev == 0xAA && b == 0x00) {        // self-test report: the mouse was replugged
                     if (ps2_setup_mouse(p)) p->announce = 1;
+                    else ps2_forget(p);                 // hot-plug tries again
                     continue;
                 }
-                if ((b & 0xC8) != 0x08) continue;       // bit 3 set, overflow bits clear
+                if (!(b & 0x08) || (b & 0xC0)) continue; // not a header: stay at byte 0
             }
             p->pkt[p->pkt_n++] = (uint8_t)b;
             if (p->pkt_n < p->packet_len) continue;
             p->pkt_n = 0;
             p->last_byte = 0;
+            uint8_t head = p->pkt[0];
             int dx = (int)p->pkt[1] - ((p->pkt[0] & 0x10) ? 256 : 0);
             int dy = -((int)p->pkt[2] - ((p->pkt[0] & 0x20) ? 256 : 0));
             if (p->packet_len == 4) {
                 int z = p->id == 4 ? ((p->pkt[3] & 0x0F) ^ 8) - 8 : (int8_t)p->pkt[3];
-                // A real wheel step is small. A shifted packet often puts a header byte (0x08...) here,
-                // which would scroll down: drop all of it, its buttons and motion are garbage too
-                if (z > PS2_WHEEL_MAX || z < -PS2_WHEEL_MAX) { p->wheel_dir = 0; continue; }
+                // Only the wheel value is ever ignored: motion and buttons always count
+                if (z > PS2_WHEEL_MAX || z < -PS2_WHEEL_MAX) {
+                    z = 0;
+                    if ((p->pkt[3] & 0xC8) == 0x08) {   // it is the next packet's header
+                        p->pkt[0] = p->pkt[3];
+                        p->pkt_n = 1;
+                        if (++p->shifted >= 3) p->packet_len = 3;
+                    }
+                } else p->shifted = 0;
                 int8_t dir = z > 0 ? 1 : z < 0 ? -1 : 0;
-                // A wheel turn with the mouse still counts at once; with motion it must repeat
-                int repeat = dir == p->wheel_dir && p->rx_ms - p->wheel_ms <= PS2_WHEEL_MS;
-                if (dir && ((!dx && !dy) || repeat)) e->wheel = dir;
-                p->wheel_dir = dir;
-                p->wheel_ms = p->rx_ms;
+                if (dir) {                              // while moving it must repeat
+                    int repeat = dir == p->wheel_dir && p->rx_ms - p->wheel_ms <= PS2_WHEEL_MS;
+                    if ((!dx && !dy) || repeat) e->wheel = dir;
+                    p->wheel_dir = dir;
+                    p->wheel_ms = p->rx_ms;
+                }
             }
             e->type = PS2_EV_MOUSE;
-            e->buttons = ps2_debounce(p, p->pkt[0] & 7, p->rx_ms);
+            e->buttons = ps2_debounce(p, head & 7, p->rx_ms);
             e->dx = dx;
             e->dy = dy;
-            if (e->dx || e->dy || e->wheel || (p->pkt[0] & 7)) ps2_input_count++;
+            if (e->dx || e->dy || e->wheel || (head & 7)) ps2_input_count++;
             return 1;
         }
         // No further frame arrived: the pending button state has held, so report it now
