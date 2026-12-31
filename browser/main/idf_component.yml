@@ -2,3 +2,4 @@
 dependencies:
   idf: ">=5.3"
   espressif/esp_jpeg: "^1.2.0"
+  espressif/esp_audio_codec: "^2.3.0"

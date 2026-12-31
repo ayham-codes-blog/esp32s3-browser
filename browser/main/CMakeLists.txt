@@ -1,6 +1,6 @@
 # browser/main/CMakeLists.txt
 idf_component_register(
-    SRCS "main.c" "lcd.c" "net.c" "html.c" "url.c" "image.c" "storage.c" "loader.c"
+    SRCS "main.c" "lcd.c" "net.c" "html.c" "url.c" "image.c" "storage.c" "loader.c" "download.c" "audio.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         esp_wifi
@@ -10,6 +10,7 @@ idf_component_register(
         esp_http_server
         mbedtls
         driver
+        esp_driver_i2s
         esp_timer
         esp_lcd
         esp_psram
