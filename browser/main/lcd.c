@@ -10,6 +10,7 @@
 #include "board.h"
 #include "font.h"
 #include "lcd.h"
+#include "page.h"
 
 #define LINES 16
 #define CUR_W 8
@@ -118,7 +119,29 @@ void lcd_frame(int x, int y, int w, int h, uint16_t c) {
     lcd_fill(x, y, 1, h, c); lcd_fill(x + w - 1, y, 1, h, c);
 }
 
+// 1.25x: cells alternate 7 and 8 px (times scale), 15 px tall
+static void text_zoomed(int x, int y, const char *s, int n, uint16_t fg, int scale, int style) {
+    int ch = 15 * scale, i = 0;
+    for (; i < n && s[i]; i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (c < 32 || c > 126) c = '?';
+        int x0 = x + i * 15 * scale / 2, cw = x + (i + 1) * 15 * scale / 2 - x0;
+        for (int dy = 0; dy < ch; dy++) {
+            int row = dy * FONT_H / ch;
+            uint8_t bits = FONT6X12[c - 32][row];
+            int slant = (style & ST_ITALIC) && row < 6 ? 1 : 0;
+            for (int dx = 0; dx < cw; dx++) {
+                if (!(bits & (1 << (FONT_W - 1 - dx * FONT_W / cw)))) continue;
+                px(x0 + dx + slant, y + dy, fg);
+                if (style & ST_BOLD) px(x0 + dx + slant + 1, y + dy, fg);
+            }
+        }
+    }
+    if (style & ST_UNDERLINE) lcd_fill(x, y + 11 * ch / FONT_H, i * 15 * scale / 2, 1, fg);
+}
+
 void lcd_text(int x, int y, const char *s, int n, uint16_t fg, int scale, int style) {
+    if (style & ST_ZOOM) { text_zoomed(x, y, s, n, fg, scale, style); return; }
     int start = x;
     for (int i = 0; i < n && s[i]; i++, x += FONT_W * scale) {
         uint8_t c = (uint8_t)s[i];
@@ -176,8 +199,11 @@ void lcd_present(int cx, int cy) {
     lcd_flush_rect(0, 0, LCD_W, LCD_H);
 }
 
+// Re-sends the pointer box, whatever was painted last
+static void cursor_refresh(void) { if (cur_x >= 0) lcd_flush_rect(cur_x, cur_y, CUR_W, CUR_H); }
+
 void lcd_cursor(int cx, int cy) {
-    if (cx == cur_x && (cx < 0 || cy == cur_y)) return;
+    if (cx == cur_x && (cx < 0 || cy == cur_y)) { cursor_refresh(); return; }
     int ox = cur_x, oy = cur_y;
     cur_x = cx;                                                 // set first: the old box is restored clean
     cur_y = cy;

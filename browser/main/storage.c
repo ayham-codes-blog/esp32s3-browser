@@ -1,5 +1,7 @@
 // browser/main/storage.c
 // microSD on its own SPI host. Nothing here ever formats the card or touches internal flash.
+#include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,8 +25,10 @@
 #define SD_CS   10
 #define SD_SCK  13
 #define DIR_    "/sdcard/browser"
+#define SAVED_  DIR_ "/saved"
+#define DOWN_   "/sdcard/downloads"
 
-settings_t settings = { .brightness = 100, .dark = 1, .engine = 0 };
+settings_t settings = { .brightness = 100, .dark = 1, .engine = 0, .searx = SEARX_DEFAULT };
 static int ready, nmarks, nhist;
 static entry_t *marks, *hist;                   // hist[0] is the oldest
 
@@ -39,13 +43,15 @@ static void mount(void) {
     sdspi_device_config_t dev = SDSPI_DEVICE_CONFIG_DEFAULT();
     dev.gpio_cs = SD_CS;
     dev.host_id = SPI3_HOST;
-    esp_vfs_fat_mount_config_t mc = { .format_if_mount_failed = false, .max_files = 3 };
+    esp_vfs_fat_mount_config_t mc = { .format_if_mount_failed = false, .max_files = 5 };
     sdmmc_card_t *card = NULL;
     if (esp_vfs_fat_sdspi_mount("/sdcard", &host, &dev, &mc, &card) != ESP_OK) {
         spi_bus_free(SPI3_HOST);
         return;
     }
     mkdir(DIR_, 0775);
+    mkdir(SAVED_, 0775);
+    mkdir(DOWN_, 0775);
     struct stat st;
     ready = !stat(DIR_, &st);
 }
@@ -97,19 +103,25 @@ static void set_entry(entry_t *e, const char *url, const char *title) {
 void storage_save_settings(void) {
     FILE *f = begin_save();
     if (!f) return;
-    fprintf(f, "brightness=%d\ndark=%d\nengine=%d\n", settings.brightness, settings.dark, settings.engine);
+    fprintf(f, "brightness=%d\ndark=%d\nengine=%d\nzoom=%d\nsearx_base=%s\n",
+            settings.brightness, settings.dark, settings.engine, settings.zoom, settings.searx);
     end_save(f, DIR_ "/settings.cfg");
 }
 
 static void load_settings(void) {
     FILE *f = ready ? fopen(DIR_ "/settings.cfg", "r") : NULL;
     if (!f) return;
-    char line[40];
+    char line[160];
     int v;
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "brightness=%d", &v) == 1) settings.brightness = v < 10 ? 10 : v > 100 ? 100 : v;
         else if (sscanf(line, "dark=%d", &v) == 1) settings.dark = v != 0;
-        else if (sscanf(line, "engine=%d", &v) == 1) settings.engine = v >= 0 && v < 4 ? v : 0;
+        else if (sscanf(line, "engine=%d", &v) == 1) settings.engine = v >= 0 && v < ENGINE_COUNT ? v : 0;
+        else if (sscanf(line, "zoom=%d", &v) == 1) settings.zoom = v != 0;
+        else if (!strncmp(line, "searx_base=", 11)) {
+            chomp(line);
+            if (line[11]) snprintf(settings.searx, sizeof(settings.searx), "%s", line + 11);
+        }
     }
     fclose(f);
 }
@@ -240,4 +252,101 @@ void history_add(const char *url, const char *title) {
 void history_clear(void) {
     nhist = 0;
     save_list(DIR_ "/history.txt", hist, 0);
+}
+
+// ---------- offline pages and downloads ----------
+static unsigned hash_of(const char *s) {
+    unsigned h = 2166136261u;
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+    return h;
+}
+
+// Keeps [A-Za-z0-9._-]; everything else becomes one '_'
+static void sanitize(const char *s, char *out, size_t n) {
+    size_t len = 0;
+    for (; *s && len + 1 < n; s++) {
+        unsigned char c = (unsigned char)*s;
+        if ((c < 128 && isalnum(c)) || c == '-' || c == '.') out[len++] = (char)c;
+        else if (len && out[len - 1] != '_') out[len++] = '_';
+    }
+    out[len] = 0;
+    if (!len || out[0] == '.') snprintf(out, n, "page");
+}
+
+static int safe_name(const char *s) {
+    size_t n = strlen(s);
+    if (n < 6 || n > 63 || s[0] == '.' || strcmp(s + n - 5, ".html")) return 0;
+    for (; *s; s++)
+        if (!((unsigned char)*s < 128 && isalnum((unsigned char)*s)) && !strchr("._-", *s)) return 0;
+    return 1;
+}
+
+static int write_file(const char *path, const char *head, const void *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    if (head) fputs(head, f);
+    int ok = fwrite(data, 1, len, f) == len;
+    if (fclose(f)) ok = 0;
+    if (!ok) unlink(path);
+    return ok;
+}
+
+int storage_save_page(const char *title, const char *url, int plain, const char *html, size_t len) {
+    if (!ready || !html) return 0;
+    char name[48], path[128], head[URL_MAX + 48];
+    sanitize(title && title[0] ? title : url, name, sizeof(name));
+    snprintf(path, sizeof(path), SAVED_ "/%s-%04x.html", name, hash_of(url) & 0xFFFF);
+    snprintf(head, sizeof(head), "<!--saved-from:%d %s -->\n", plain != 0, url);
+    return write_file(path, head, html, len);
+}
+
+void storage_list_saved(void (*cb)(const char *name, void *ctx), void *ctx) {
+    DIR *d = ready ? opendir(SAVED_) : NULL;
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (safe_name(e->d_name)) cb(e->d_name, ctx);
+    closedir(d);
+}
+
+char *storage_load_page(const char *name, size_t *len) {
+    char path[128];
+    if (!ready || !safe_name(name)) return NULL;
+    snprintf(path, sizeof(path), SAVED_ "/%s", name);
+    struct stat st;
+    if (stat(path, &st) || st.st_size <= 0 || st.st_size > 1600 * 1024) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *d = heap_caps_malloc((size_t)st.st_size + 1, MALLOC_CAP_SPIRAM);
+    if (d) {
+        *len = fread(d, 1, (size_t)st.st_size, f);
+        d[*len] = 0;
+    }
+    fclose(f);
+    return d;
+}
+
+void storage_delete_page(const char *name) {
+    char path[128];
+    if (!ready || !safe_name(name)) return;
+    snprintf(path, sizeof(path), SAVED_ "/%s", name);
+    unlink(path);
+}
+
+int storage_save_download(const char *url, const void *data, size_t len, char *path, size_t n) {
+    if (!ready || len < 4) return 0;
+    const unsigned char *d = data;
+    const char *ext = d[0] == 0xFF && d[1] == 0xD8 ? "jpg" : !memcmp(d, "\x89PNG", 4) ? "png" :
+                      !memcmp(d, "GIF8", 4) ? "gif" : !memcmp(d, "RIFF", 4) ? "webp" : NULL;
+    if (!ext) return 0;                                 // not an image
+    char name[40];
+    const char *end = url + strcspn(url, "?#"), *slash = end;
+    while (slash > url && slash[-1] != '/') slash--;
+    char seg[64];
+    snprintf(seg, sizeof(seg), "%.*s", (int)(end - slash), slash);
+    char *dot = strrchr(seg, '.');
+    if (dot) *dot = 0;
+    sanitize(seg, name, sizeof(name));
+    snprintf(path, n, DOWN_ "/%s-%08x.%s", name, hash_of(url), ext);
+    return write_file(path, NULL, data, len);
 }

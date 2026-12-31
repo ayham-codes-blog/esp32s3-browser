@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "esp_heap_caps.h"
 #include "page.h"
 #include "url.h"
 #include "font.h"
@@ -16,6 +17,11 @@
 #define MAX_RULES 128
 #define MAX_ANCHORS 128
 #define IMG_MAX_W 308
+#define GEN_MAX (96 * 1024)
+#define RAW_MAX (1536 * 1024)
+#define SHOTS 12                      // image results per page
+
+int page_zoom;
 #define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
 typedef struct {
@@ -48,6 +54,7 @@ typedef struct {
     int nrules;
     int x, y, line_h, line_first, space, images;
     extra_t *extra;
+    int offline;
 } ctx_t;
 
 void *arena_alloc(arena_t *a, size_t n) {
@@ -306,7 +313,7 @@ static void gap(ctx_t *c, int g) {
 }
 
 static void place(ctx_t *c, item_t *it, int w, int h) {
-    int sp = c->space && c->x > top(c)->left ? 6 * top(c)->scale : 0;
+    int sp = c->space && c->x > top(c)->left ? (page_zoom ? 7 : 6) * top(c)->scale : 0;
     if (c->x + sp + w > VIEW_W - PAD && c->x > top(c)->left) {
         c->p->nitems--;                                     // move the item past the line break
         item_t copy = *it;
@@ -326,9 +333,9 @@ static void place(ctx_t *c, item_t *it, int w, int h) {
 
 static void word(ctx_t *c, const char *s, int n) {
     style_t *st = top(c);
-    int cw = 6 * st->scale;
+    int half = (page_zoom ? 15 : 12) * st->scale;            // twice the character width
     while (n > 0) {
-        int fit = (VIEW_W - PAD - st->left) / cw;
+        int fit = 2 * (VIEW_W - PAD - st->left) / half;
         int k = n < fit ? n : (fit > 0 ? fit : 1);
         const char *copy = dup_n(&c->p->arena, s, (size_t)k);
         item_t *it = add_item(c, IT_TEXT);
@@ -337,9 +344,9 @@ static void word(ctx_t *c, const char *s, int n) {
         it->len = (uint16_t)strlen(copy);
         it->fg = st->fg;
         it->bg = st->bg;
-        it->style = st->style;
+        it->style = (uint8_t)(st->style | (page_zoom ? ST_ZOOM : 0));
         it->scale = st->scale;
-        place(c, it, k * cw, LINE_H * st->scale);
+        place(c, it, (k * half + 1) / 2, (page_zoom ? 13 : LINE_H) * st->scale);
         s += k;
         n -= k;
     }
@@ -356,7 +363,7 @@ static void text_run(ctx_t *c, const char *s, const char *end) {
             if (ch == '\n') {
                 if (n) word(c, w, n);
                 n = 0;
-                if (!c->line_h) c->line_h = LINE_H;
+                if (!c->line_h) c->line_h = page_zoom ? 13 : LINE_H;
                 flush_line(c);
                 continue;
             }
@@ -471,13 +478,24 @@ static void meta_refresh(ctx_t *c, const char *a, const char *ae) {
     char target[URL_MAX];
     snprintf(target, sizeof(target), "%s", s);
     target[strcspn(target, "'\"")] = 0;
-    if (url_resolve(c->base, target, url, sizeof(url))) c->extra->refresh = dup_n(&c->p->arena, url, strlen(url));
+    if (!c->offline && url_resolve(c->base, target, url, sizeof(url)) && !strstr(url, ".invalid/")) c->extra->refresh = dup_n(&c->p->arena, url, strlen(url));
 }
 
 // ---------- tags ----------
 static const char BLOCKS[] = " p div h1 h2 h3 h4 h5 h6 ul ol li blockquote pre table tr form section article "
                              "nav header footer main aside center figure dl dt dd fieldset body ";
 static const char VOIDS[] = " br hr img input meta link area base col embed source track wbr ";
+
+// Formats image_decode() cannot read: not worth a request
+static int undecodable(const char *url) {
+    size_t n = strcspn(url, "?#");
+    static const char *const EXT[] = { ".svg", ".gif", ".webp", ".avif", ".ico" };
+    for (size_t i = 0; i < sizeof(EXT) / sizeof(EXT[0]); i++) {
+        size_t e = strlen(EXT[i]);
+        if (n > e && !strncasecmp(url + n - e, EXT[i], e)) return 1;
+    }
+    return 0;
+}
 
 static const char *start_tag(ctx_t *c, const char *tag, const char *a, const char *ae,
                              const char *after, const char *end) {
@@ -590,13 +608,24 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
         } else if (!strcmp(tag, "img")) {
             int w = 0, h = 0;
             const uint16_t *px = NULL;
-            char alt[48];
+            char alt[48], num[8];
             attr(a, ae, "alt", alt, sizeof(alt));
-            if (c->img && c->images < 12 && attr(a, ae, "src", v, sizeof(v)) && url_resolve(c->base, v, url, sizeof(url))) {
-                c->images++;
-                int room = VIEW_W - PAD - st.left;
-                px = c->img(url, room > IMG_MAX_W ? IMG_MAX_W : room, &c->p->arena, &w, &h);
+            int tiny = (attr(a, ae, "width", num, sizeof(num)) && atoi(num) <= 2 && atoi(num) >= 0 && isdigit((unsigned char)num[0])) ||
+                       (attr(a, ae, "height", num, sizeof(num)) && atoi(num) <= 2 && isdigit((unsigned char)num[0]));
+            if (tiny) return after;                             // tracking pixel
+            int room = VIEW_W - PAD - st.left;
+            if (room > IMG_MAX_W) room = IMG_MAX_W;
+            if (attr(a, ae, "data-w", num, sizeof(num)) && atoi(num) > 0 && atoi(num) < room) room = atoi(num);
+            if (c->img && c->images < SHOTS) {
+                int counted = 0;
+                for (int pass = 0; pass < 2 && !px; pass++) {
+                    if (!attr(a, ae, pass ? "data-fallback" : "src", v, sizeof(v)) || !v[0] ||
+                        !url_resolve(c->base, v, url, sizeof(url)) || undecodable(url)) continue;
+                    if (!counted++) c->images++;
+                    px = c->img(url, room, &c->p->arena, &w, &h);
+                }
             }
+            if (px && w <= 2 && h <= 2) return after;
             if (px) {
                 item_t *it = add_item(c, IT_IMG);
                 if (it) { it->pix = px; place(c, it, w, h); }
@@ -701,6 +730,268 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
     return after;
 }
 
+// ---------- image search: results and preview become a small HTML page ----------
+typedef struct { char img[URL_MAX], thumb[URL_MAX], src[URL_MAX], title[48]; int order; } shot_t;
+typedef struct { char *p; size_t n; } out_t;
+
+static void put(out_t *o, const char *s) {
+    size_t n = strlen(s);
+    if (o->n + n + 1 > GEN_MAX) return;
+    memcpy(o->p + o->n, s, n + 1);
+    o->n += n;
+}
+
+// Attribute- and text-safe; URLs also get non-ASCII percent-encoded, which attr() would otherwise fold
+static void put_esc(out_t *o, const char *s, int is_url) {
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        char one[4] = { *s, 0 };
+        if (is_url && (c >= 128 || c <= 32)) snprintf(one, sizeof(one), "%%%02X", c);
+        put(o, c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : c == '"' ? "&quot;" : c == '\'' ? "&#39;" : one);
+    }
+}
+
+// --- just enough JSON: values are found in place, nothing is allocated
+static const char *js_ws(const char *s, const char *e) {
+    while (s < e && (isspace((unsigned char)*s) || *s == ',' || *s == ':')) s++;
+    return s;
+}
+
+static const char *js_skip(const char *s, const char *e) {
+    int depth = 0, q = 0;
+    for (; s < e; s++) {
+        if (q) {
+            if (*s == '\\') s++;
+            else if (*s == '"') { q = 0; if (!depth) return s + 1; }
+        } else if (*s == '"') q = 1;
+        else if (*s == '{' || *s == '[') depth++;
+        else if (*s == '}' || *s == ']') { if (!depth) return s; if (!--depth) return s + 1; }
+        else if (!depth && (*s == ',' || isspace((unsigned char)*s))) return s;
+    }
+    return e;
+}
+
+// Value of "key" in the object at s, or NULL
+static const char *js_get(const char *s, const char *e, const char *key) {
+    if (!s || s >= e || *s != '{') return NULL;
+    size_t kl = strlen(key);
+    for (s = js_ws(s + 1, e); s < e && *s == '"';) {
+        const char *k = s + 1, *after = js_skip(s, e), *v = js_ws(after, e);
+        if ((size_t)(after - k) == kl + 1 && !memcmp(k, key, kl)) return v;
+        s = js_ws(js_skip(v, e), e);
+    }
+    return NULL;
+}
+
+// Copies a string value, undoing escapes; \uXXXX becomes UTF-8
+static void js_str(const char *s, const char *e, char *out, size_t n) {
+    size_t len = 0;
+    out[0] = 0;
+    if (!s || s >= e || *s != '"') return;
+    for (s++; s < e && *s != '"' && len + 4 < n; s++) {
+        if (*s != '\\') { out[len++] = *s; continue; }
+        if (++s >= e) break;
+        if (*s == 'u' && s + 4 < e) {
+            char hex[5] = { s[1], s[2], s[3], s[4], 0 };
+            unsigned cp = (unsigned)strtoul(hex, NULL, 16);
+            s += 4;
+            if (cp < 0x80) out[len++] = (char)cp;
+            else if (cp < 0x800) { out[len++] = (char)(0xC0 | cp >> 6); out[len++] = (char)(0x80 | (cp & 63)); }
+            else { out[len++] = (char)(0xE0 | cp >> 12); out[len++] = (char)(0x80 | ((cp >> 6) & 63)); out[len++] = (char)(0x80 | (cp & 63)); }
+        } else out[len++] = *s == 'n' || *s == 't' || *s == 'r' ? ' ' : *s;
+    }
+    out[len] = 0;
+}
+
+static int searx_json(const char *s, const char *e, shot_t *sh) {
+    const char *a = js_get(js_ws(s, e), e, "results");
+    int n = 0;
+    if (!a || *a != '[') return 0;
+    for (a = js_ws(a + 1, e); a < e && *a == '{' && n < SHOTS; a = js_ws(js_skip(a, e), e)) {
+        shot_t *x = &sh[n];
+        js_str(js_get(a, e, "img_src"), e, x->img, sizeof(x->img));
+        js_str(js_get(a, e, "thumbnail_src"), e, x->thumb, sizeof(x->thumb));
+        if (!x->thumb[0]) js_str(js_get(a, e, "thumbnail"), e, x->thumb, sizeof(x->thumb));
+        js_str(js_get(a, e, "url"), e, x->src, sizeof(x->src));
+        js_str(js_get(a, e, "title"), e, x->title, sizeof(x->title));
+        if (x->img[0]) n++;
+    }
+    return n;
+}
+
+static int shot_cmp(const void *a, const void *b) { return ((const shot_t *)a)->order - ((const shot_t *)b)->order; }
+
+static int commons_json(const char *s, const char *e, shot_t *sh) {
+    const char *pages = js_get(js_get(js_ws(s, e), e, "query"), e, "pages");
+    int n = 0;
+    if (!pages || *pages != '{') return 0;
+    for (const char *k = js_ws(pages + 1, e); k < e && *k == '"' && n < SHOTS;) {
+        const char *v = js_ws(js_skip(k, e), e), *info = js_get(v, e, "imageinfo");
+        k = js_ws(js_skip(v, e), e);
+        if (!info || *info != '[') continue;
+        info = js_ws(info + 1, e);
+        shot_t *x = &sh[n];
+        js_str(js_get(info, e, "thumburl"), e, x->img, sizeof(x->img));
+        if (!x->img[0]) js_str(js_get(info, e, "url"), e, x->img, sizeof(x->img));
+        js_str(js_get(info, e, "descriptionurl"), e, x->src, sizeof(x->src));
+        js_str(js_get(v, e, "title"), e, x->title, sizeof(x->title));
+        const char *idx = js_get(v, e, "index");
+        x->order = idx ? atoi(idx) : 99;
+        snprintf(x->thumb, sizeof(x->thumb), "%s", x->img);
+        char *w = strstr(x->thumb, "/330px-");                  // grid tiles need less
+        if (w) memcpy(w, "/250px-", 7);
+        if (x->img[0]) n++;
+    }
+    qsort(sh, (size_t)n, sizeof(*sh), shot_cmp);
+    return n;
+}
+
+// Next <name ...> tag at or after s: returns its end, with the attribute span in a/ae
+static const char *next_tag(const char *s, const char *e, const char *name, const char **a, const char **ae) {
+    size_t nl = strlen(name);
+    for (; s + nl + 2 < e; s++) {
+        if (*s != '<' || strncasecmp(s + 1, name, nl) || !isspace((unsigned char)s[1 + nl])) continue;
+        const char *q = s + 1 + nl;
+        char quote = 0;
+        *a = q;
+        while (q < e && (quote || *q != '>')) {
+            if (quote) { if (*q == quote) quote = 0; }
+            else if (*q == '"' || *q == '\'') quote = *q;
+            q++;
+        }
+        *ae = q;
+        return q < e ? q + 1 : e;
+    }
+    return NULL;
+}
+
+// SearXNG's HTML results (JSON off), and any plain page of linked thumbnails such as Mojeek's
+static int html_shots(const char *s, const char *e, const char *base, shot_t *sh) {
+    int n = 0;
+    const char *a, *ae, *q = s;
+    char v[URL_MAX], cls[64];
+    int searx = strstr(base, "categories=images") != NULL;
+    while (n < SHOTS && (q = next_tag(q, e, "a", &a, &ae)) != NULL) {
+        const char *close = find_close(q, e, "a"), *ia, *iae;
+        char href[URL_MAX];
+        if (!attr(a, ae, "href", href, sizeof(href)) || !next_tag(q, close, "img", &ia, &iae)) continue;
+        shot_t *x = &sh[n];
+        if (!attr(ia, iae, "data-src", v, sizeof(v))) attr(ia, iae, "src", v, sizeof(v));
+        attr(ia, iae, "class", cls, sizeof(cls));
+        if (searx && !strstr(cls, "image_thumbnail")) continue;
+        if (!v[0] || strstr(v, "logo") || strstr(v, "favicon") || strstr(v, ".svg")) continue;
+        if (!url_resolve(base, v, x->thumb, sizeof(x->thumb))) continue;
+        if (!url_resolve(base, href, x->src, sizeof(x->src))) continue;
+        attr(ia, iae, "alt", x->title, sizeof(x->title));
+        int direct = searx || strstr(x->src, ".jpg") || strstr(x->src, ".jpeg") || strstr(x->src, ".png");
+        snprintf(x->img, sizeof(x->img), "%s", direct ? x->src : x->thumb);
+        if (searx) {                                            // the source page follows in the detail box
+            const char *u = strstr(q, "result-url"), *ua, *uae, *next = strstr(q, "<article");
+            if (u && (!next || u < next) && next_tag(u, e, "a", &ua, &uae) && attr(ua, uae, "href", v, sizeof(v)))
+                url_resolve(base, v, x->src, sizeof(x->src));
+        }
+        n++;
+    }
+    return n;
+}
+
+static int hexd(char c) { return isdigit((unsigned char)c) ? c - '0' : (c | 32) - 'a' + 10; }
+
+static void query_value(const char *url, char key, char *out, size_t n) {
+    size_t len = 0;
+    out[0] = 0;
+    for (const char *p = strchr(url, '?'); p; p = strchr(p + 1, '&')) {
+        if (p[1] != key || p[2] != '=') continue;
+        for (p += 3; *p && *p != '&' && len + 1 < n; p++) {
+            if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+                out[len++] = (char)(hexd(p[1]) << 4 | hexd(p[2]));
+                p += 2;
+            } else out[len++] = *p == '+' ? ' ' : *p;
+        }
+        out[len] = 0;
+        return;
+    }
+}
+
+// Link to the preview page, dropping the least useful fields if it would not fit in URL_MAX
+static void preview_url(const shot_t *x, char *out, char *tmp) {
+    static const char KEY[] = "itsn";
+    const char *val[4] = { x->img, x->thumb, x->src, x->title };
+    size_t len = (size_t)snprintf(out, URL_MAX, "%s?", IMGVIEW_URL);
+    int order[4] = { 0, 2, 1, 3 };
+    for (int j = 0; j < 4; j++) {
+        int i = order[j];
+        url_encode(val[i], tmp, URL_MAX * 3);
+        if (len + strlen(tmp) + 4 < URL_MAX - 8) len += (size_t)snprintf(out + len, URL_MAX - len, "%c=%s&", KEY[i], tmp);
+        else if (i == 0) { snprintf(out, URL_MAX, "%s", x->img); return; }   // too long: open the image itself
+    }
+    out[len - 1] = 0;
+}
+
+// Returns a generated page for image-search URLs, else NULL
+static char *image_page(const char *body, size_t len, const char *base, size_t *out_len) {
+    int view = !strncmp(base, IMGVIEW_URL, strlen(IMGVIEW_URL));
+    int commons = strstr(base, "commons.wikimedia.org/w/api.php") != NULL;
+    int searx = strstr(base, "/search?") && strstr(base, "categories=images");
+    int mojeek = strstr(base, "mojeek.com/search") && strstr(base, "fmt=images");
+    if (!view && !commons && !searx && !mojeek) return NULL;
+
+    out_t o = { heap_caps_malloc(GEN_MAX, MALLOC_CAP_SPIRAM), 0 };
+    shot_t *sh = heap_caps_calloc(SHOTS, sizeof(*sh), MALLOC_CAP_SPIRAM);
+    char *link = heap_caps_malloc(URL_MAX * 4, MALLOC_CAP_SPIRAM);
+    if (!o.p || !sh || !link) { free(o.p); free(sh); free(link); return NULL; }
+    o.p[0] = 0;
+
+    if (view) {
+        shot_t *x = sh;
+        query_value(base, 'i', x->img, sizeof(x->img));
+        query_value(base, 't', x->thumb, sizeof(x->thumb));
+        query_value(base, 's', x->src, sizeof(x->src));
+        query_value(base, 'n', x->title, sizeof(x->title));
+        put(&o, "<title>Image: ");
+        put_esc(&o, x->title, 0);
+        put(&o, "</title><p>");
+        if (x->src[0]) { put(&o, "<a href='"); put_esc(&o, x->src, 1); put(&o, "'>[Open Source Page]</a> "); }
+        put(&o, "<a href='" COPY_URL "'>[Copy Image URL]</a> <a href='" SAVE_URL "'>[Save Image]</a></p><p>");
+        put_esc(&o, x->title, 0);
+        put(&o, "</p><img alt='preview unavailable' data-w='308' src='");
+        put_esc(&o, x->img, 1);
+        put(&o, "' data-fallback='");
+        put_esc(&o, x->thumb, 1);
+        put(&o, "'>");
+    } else {
+        const char *e = body + len, *first = js_ws(body, e);
+        int json = first < e && *first == '{';
+        int n = json ? (commons ? commons_json(body, e, sh) : searx_json(body, e, sh))
+                     : commons ? 0 : html_shots(body, e, base, sh);
+        put(&o, "<title>Images</title>");
+        if (searx && !json && n) put(&o, "<p>JSON is off here: showing the HTML results.</p>");
+        if (!n) {
+            put(&o, "<p>No images.</p>");
+            if (searx) put(&o, "<p>This SearXNG instance may be rate-limiting, blocking bots or have JSON disabled. "
+                              "Change it in Settings (gear) &gt; SearXNG, or pick another image engine.</p>");
+            else put(&o, "<p>Try other words or another image engine.</p>");
+        }
+        for (int i = 0; i < n; i++) {
+            shot_t *x = &sh[i];
+            preview_url(x, link, link + URL_MAX);
+            put(&o, "<a href='");
+            put_esc(&o, link, 1);
+            put(&o, "'><img data-w='148' src='");
+            put_esc(&o, x->thumb[0] ? x->thumb : x->img, 1);
+            put(&o, "' data-fallback='");
+            put_esc(&o, x->img, 1);
+            put(&o, "' alt='");
+            put_esc(&o, x->title[0] ? x->title : "image", 0);
+            put(&o, "'></a> ");
+        }
+    }
+    free(sh);
+    free(link);
+    *out_len = o.n;
+    return o.p;
+}
+
 void page_build(page_t *p, const char *html, size_t len, const char *base, int is_plain, image_cb_t img) {
     ctx_t c;                        // on the stack: the loader task and the UI both build pages
     memset(&c, 0, sizeof(c));
@@ -714,6 +1005,29 @@ void page_build(page_t *p, const char *html, size_t len, const char *base, int i
     p->ctrls = arena_alloc(&p->arena, MAX_CTRLS * sizeof(ctrl_t));
     c.rules = arena_alloc(&p->arena, MAX_RULES * sizeof(rule_t));
     if (!c.extra || !p->items || !p->links || !p->ctrls || !c.rules) { p->height = 0; return; }
+    char *made = NULL, saved_base[URL_MAX];
+    if (!strncmp(base, SAVED_URL, strlen(SAVED_URL))) {       // offline copy: resolve against where it came from
+        int plain = 0, used = 0;
+        const char *nl = memchr(html, '\n', len);
+        if (nl && sscanf(html, "<!--saved-from:%d %767s%n", &plain, saved_base, &used) == 2) {
+            base = saved_base;
+            is_plain = plain;
+            len -= (size_t)(nl + 1 - html);
+            html = nl + 1;
+            c.offline = 1;
+            img = NULL;                                        // works with Wi-Fi off
+        }
+    } else if ((made = image_page(html, len, base, &len)) != NULL) {
+        html = made;
+        is_plain = 0;
+    }
+    if (len && len <= RAW_MAX && strncmp(base, "https://about.invalid/", 22) &&
+        (p->raw = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM)) != NULL) {
+        memcpy(p->raw, html, len);
+        p->raw[len] = 0;
+        p->raw_len = len;
+        p->raw_plain = (uint8_t)(is_plain != 0);
+    }
     c.p = p;
     c.base = base;
     c.img = img;
@@ -764,6 +1078,7 @@ void page_build(page_t *p, const char *html, size_t len, const char *base, int i
     }
     if (c.line_h) flush_line(&c);
     p->height = c.y + PAD;
+    free(made);
 }
 
 int page_anchor_y(const page_t *p, const char *id) {

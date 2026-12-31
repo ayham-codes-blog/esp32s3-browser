@@ -1,10 +1,13 @@
 // browser/main/storage.h
 // Bookmarks, history and settings on the microSD card. They stay in RAM if there is no card.
 #pragma once
+#include <stddef.h>
 #include "url.h"
 
 typedef struct { char url[URL_MAX]; char title[48]; } entry_t;
-typedef struct { int brightness, dark, engine; } settings_t;
+#define ENGINE_COUNT 7               // 0..3 web, 4 SearXNG images, 5 Commons, 6 Mojeek images
+#define SEARX_DEFAULT "https://searx.be"
+typedef struct { int brightness, dark, engine, zoom; char searx[128]; } settings_t;
 #define BOOKMARK_MAX 32
 #define HISTORY_MAX  64
 
@@ -34,3 +37,10 @@ int  history_count(void);
 const entry_t *history_get(int i);              // 0 = newest
 void history_add(const char *url, const char *title);
 void history_clear(void);
+
+// Offline pages in /sdcard/browser/saved, downloads in /sdcard/downloads
+int   storage_save_page(const char *title, const char *url, int plain, const char *html, size_t len);
+void  storage_list_saved(void (*cb)(const char *name, void *ctx), void *ctx);
+char *storage_load_page(const char *name, size_t *len);      // PSRAM, NUL terminated; NULL if missing
+void  storage_delete_page(const char *name);
+int   storage_save_download(const char *url, const void *data, size_t len, char *path, size_t n);

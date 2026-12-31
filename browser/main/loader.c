@@ -42,6 +42,7 @@ int page_make(page_t *p, const char *html, size_t len, const char *base, int pla
 
 void page_free(page_t *p) {
     free(p->arena.base);
+    free(p->raw);
     memset(p, 0, sizeof(*p));
 }
 
@@ -49,7 +50,7 @@ static const uint16_t *load_image(const char *url, int max_w, arena_t *a, int *w
     if (cancel_load) return NULL;
     net_resp_t *r = heap_caps_malloc(sizeof(*r), MALLOC_CAP_SPIRAM);
     const uint16_t *px = NULL;
-    if (r && net_fetch(url, NULL, r)) {
+    if (r && net_fetch_image(url, r)) {
         if (r->status == 200 && !cancel_load) px = image_decode((const uint8_t *)r->body, r->len, max_w, a, w, h);
         free(r->body);
     }

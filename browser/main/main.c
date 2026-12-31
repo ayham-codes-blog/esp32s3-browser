@@ -70,6 +70,7 @@ static void heartbeat(int x, int y) {
     lcd_clip(0, LCD_H);
     draw_tick(x, y);
     lcd_flush_rect(x, y, 24, 12);
+    move_pointer();
 }
 
 // ---------- leaving the app ----------
@@ -948,16 +949,23 @@ static const ctrl_t *field_k;               // control that field_c belongs to
 static struct { int on, nav, index; char url[URL_MAX], frag[40]; } pend[TAB_MAX];
 static int sb_grab = -1;                    // pointer offset inside the scrollbar thumb while dragging
 static int menu_open, menu_x, menu_y;       // right-click menu
+static int editing_searx;                   // the address bar is editing the SearXNG URL
+static int allow_save;                      // set only while a preview page's Save Image is followed
 static char menu_link[URL_MAX];
 
 static void wifi_menu(void);
 
-static const char *const ENGINE_NAME[] = { "DuckDuckGo Lite", "Google Basic", "Wikipedia", "FrogFind" };
-static const char *const ENGINE_URL[] = {
+static const char *const ENGINE_NAME[ENGINE_COUNT] = { "DuckDuckGo Lite", "Google Basic", "Wikipedia", "FrogFind",
+                                                      "SearXNG Images", "Commons Images", "Mojeek Images" };
+static const char *const ENGINE_URL[ENGINE_COUNT] = {
     "https://lite.duckduckgo.com/lite/?q=%s",
     "https://www.google.com/search?q=%s&gbv=1",
     "https://en.wikipedia.org/w/index.php?search=%s",
     "http://frogfind.com/?q=%s",
+    NULL,                                       // SearXNG: built from settings.searx
+    "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=%s"
+        "&gsrlimit=12&prop=imageinfo&iiprop=url%%7Cmime%%7Csize&iiurlwidth=308&format=json",
+    "https://www.mojeek.com/search?q=%s&fmt=images&safe=0",
 };
 
 #define TAB (tabs[active])
@@ -1051,8 +1059,14 @@ static void draw_view(void) {
             uint16_t fg = text_fg(it->fg);
             if (it->link >= 0) fg = lit ? t->focus : t->link;
             if (lit && it->link >= 0) lcd_fill(it->x, y, it->w, it->h, t->card);
-            lcd_text(it->x, y - 2 * it->scale, it->text, it->len, fg, it->scale, it->style);   // tight lines
+            lcd_text(it->x, y - (it->style & ST_ZOOM ? 5 * it->scale / 2 : 2 * it->scale), it->text, it->len, fg, it->scale, it->style);   // tight lines
         }
+    }
+    if (hover >= 0 && hover < p->nitems && p->items[hover].link >= 0) {       // link preview strip
+        const char *u = p->links[p->items[hover].link];
+        if (!strncmp(u, IMGVIEW_URL, strlen(IMGVIEW_URL))) u = "Open image preview";
+        lcd_fill(0, BAR_H + VIEW_H - 12, SB_X, 12, t->card);
+        lcd_text(3, BAR_H + VIEW_H - 12, u, 51, t->text, 1, 0);
     }
     int ty, th;
     lcd_fill(SB_X, BAR_H, LCD_W - SB_X, VIEW_H, t->card);
@@ -1108,17 +1122,20 @@ static void draw_bar(void) {
     lcd_fill(65, TAB_H + 1, 167, TOOL_H - 2, page_bg(0xFFFF));
     lcd_frame(65, TAB_H + 1, 167, TOOL_H - 2, editing_bar ? t->focus : t->edge);
     char load[64];
-    const char *url = TAB.url[0] && strncmp(TAB.url, "about:", 6) ? TAB.url : "Search or URL";
+    int images = settings.engine >= 4;
+    const char *url = TAB.url[0] && strncmp(TAB.url, "about:", 6) ? TAB.url : images ? "Search images or URL" : "Search or URL";
     const char *s = editing_bar ? bar : status[0] ? status : url;
     if (!editing_bar && loading) {
         const char *h = strstr(pend[active].url, "://");
         snprintf(load, sizeof(load), "Loading %.50s", h ? h + 3 : pend[active].url);
         s = load;
     }
-    int room = 27;
+    int room = 23;
     int from = editing_bar && (int)bar_c > room - 1 ? (int)bar_c - room + 1 : 0;
     lcd_text(68, TAB_H + 3, s + from, room, editing_bar || !loading ? t->text : t->focus, 1, 0);
     if (editing_bar) lcd_fill(68 + ((int)bar_c - from) * 6, TAB_H + 4, 1, 10, t->focus);
+    lcd_fill(214, TAB_H + 3, 16, TOOL_H - 6, images ? t->focus : t->edge);      // web / image switcher
+    lcd_text(219, TAB_H + 3, images ? "I" : "W", 1, images ? 0 : t->text, 1, ST_BOLD);
     tool_box(234, IC_KBD, vk_open ? t->focus : t->text);
     tool_box(256, IC_STAR, bookmark_has(TAB.url) ? t->focus : t->text);
     tool_box(278, IC_CLOCK, t->text);
@@ -1126,11 +1143,12 @@ static void draw_bar(void) {
     if (proxy_on) lcd_fill(230, TAB_H + 2, 2, 2, t->focus);
 }
 
-// Settings popover: rows of 20 px
+// Settings popover
+enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
 #define POP_X 116
 #define POP_W 202
-#define POP_ROWS 6
-#define POP_H (POP_ROWS * 20 + 24)
+#define ROW_H 15
+#define POP_H (POP_ROWS * ROW_H + 20)
 
 static void draw_popover(void) {
     const theme_t *t = theme();
@@ -1138,32 +1156,41 @@ static void draw_popover(void) {
     lcd_fill(POP_X, BAR_H, POP_W, POP_H, t->card);
     lcd_frame(POP_X, BAR_H, POP_W, POP_H, t->edge);
     char rows[POP_ROWS][34];
-    snprintf(rows[0], 34, "Brightness  [-] %3d%% [+]", settings.brightness);
-    snprintf(rows[1], 34, "Theme: %s", settings.dark ? "Dark" : "Light");
-    snprintf(rows[2], 34, "Search: %s", ENGINE_NAME[settings.engine]);
-    snprintf(rows[3], 34, "Screen off (F9)");
-    snprintf(rows[4], 34, "Wi-Fi Setup (F2)");
-    snprintf(rows[5], 34, "Exit to Boot Menu (F12)");
+    snprintf(rows[P_BRIGHT], 34, "Brightness  [-] %3d%% [+]", settings.brightness);
+    snprintf(rows[P_THEME], 34, "Theme: %s", settings.dark ? "Dark" : "Light");
+    snprintf(rows[P_SEARCH], 34, "Search: %s", ENGINE_NAME[settings.engine]);
+    snprintf(rows[P_ZOOM], 34, "Text zoom: %s", settings.zoom ? "1.25x" : "1x");
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", (char *)ap.ssid, ap.rssi);
+    else snprintf(rows[P_WIFI], 34, "Wi-Fi: not connected");
+    snprintf(rows[P_NEXT], 34, "Next Wi-Fi");
+    snprintf(rows[P_SAVE], 34, "Save page offline");
+    const char *host = strstr(settings.searx, "://");
+    snprintf(rows[P_SEARX], 34, "SearXNG: %.22s", host ? host + 3 : settings.searx);
+    snprintf(rows[P_OFF], 34, "Screen off (F9)");
+    snprintf(rows[P_SETUP], 34, "Wi-Fi Setup (F2)");
+    snprintf(rows[P_EXIT], 34, "Exit to Boot Menu (F12)");
     for (int i = 0; i < POP_ROWS; i++) {
-        int y = BAR_H + 2 + i * 20;
-        if (i == pop_sel) lcd_fill(POP_X + 2, y, POP_W - 4, 18, t->edge);
-        lcd_text(POP_X + 8, y + 3, rows[i], 32, t->text, 1, 0);
+        int y = BAR_H + 2 + i * ROW_H;
+        if (i == pop_sel) lcd_fill(POP_X + 2, y, POP_W - 4, ROW_H - 1, t->edge);
+        lcd_text(POP_X + 8, y + 1, rows[i], 32, t->text, 1, 0);
     }
-    lcd_text(POP_X + 8, BAR_H + POP_H - 16, storage_ready() ? "SD: saving" : "SD: none (RAM only)", 24,
+    lcd_text(POP_X + 8, BAR_H + POP_H - 15, storage_ready() ? "SD: saving" : "SD: none (RAM only)", 24,
              t->focus, 1, 0);
-    draw_tick(POP_X + POP_W - 30, BAR_H + POP_H - 16);
+    draw_tick(POP_X + POP_W - 30, BAR_H + POP_H - 15);
 }
 
-static const char *const MENU[] = { "Open", "Copy URL", "Reload", "Back" };
-#define MENU_W 68
-#define MENU_H (4 * 14 + 2)
+static const char *const MENU[] = { "Open", "Copy URL", "Reload", "Back", "Save offline" };
+#define MENU_ROWS 5
+#define MENU_W 80
+#define MENU_H (MENU_ROWS * 14 + 2)
 
 static void draw_menu(void) {
     const theme_t *t = theme();
     lcd_clip(BAR_H, LCD_H);
     lcd_fill(menu_x, menu_y, MENU_W, MENU_H, t->card);
     lcd_frame(menu_x, menu_y, MENU_W, MENU_H, t->edge);
-    for (int i = 0; i < 4; i++) lcd_text(menu_x + 6, menu_y + 2 + i * 14, MENU[i], 10, t->text, 1, 0);
+    for (int i = 0; i < MENU_ROWS; i++) lcd_text(menu_x + 4, menu_y + 2 + i * 14, MENU[i], 12, t->text, 1, 0);
 }
 
 static void redraw(void) {
@@ -1179,6 +1206,7 @@ static void redraw(void) {
         lcd_flush_rect(0, BAR_H, LCD_W, LCD_H - BAR_H);
     }
     lcd_clip(0, LCD_H);
+    move_pointer();
 }
 
 // Redraws only the items whose highlight changes as the pointer moves over links
@@ -1203,7 +1231,9 @@ static void update_hover(void) {
         int y = it->y - TAB.scroll + BAR_H, top = y < BAR_H ? BAR_H : y;
         if (y + it->h > top) lcd_flush_rect(it->x, top, it->w, y + it->h - top);
     }
+    lcd_flush_rect(0, BAR_H + VIEW_H - 12, SB_X, 12);        // the link strip appears or goes
     lcd_clip(0, LCD_H);
+    move_pointer();
 }
 
 // ---------- internal pages ----------
@@ -1232,17 +1262,37 @@ static void add_links(text_t *t, const entry_t *e) {
     add(t, "</a></li>");
 }
 
+static void add_saved(const char *name, void *ctx) {
+    text_t *t = ctx;
+    add(t, "<li><a href='" SAVED_URL);
+    add(t, name);                               // storage only lists names that are safe here
+    add(t, "'>");
+    add_escaped(t, name);
+    add(t, "</a> <a href='" DELETE_URL);
+    add(t, name);
+    add(t, "'>[delete]</a></li>");
+}
+
 static int build_internal(page_t *p, const char *url) {
     text_t t = { heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM), 0, 96 * 1024 };
     if (!t.p) return 0;
     t.p[0] = 0;
     if (!strcmp(url, "about:history")) {
-        add(&t, "<title>History</title><h2>History</h2><p><a href='" CLEAR_ACTION "'>[Clear history]</a></p><ul>");
+        add(&t, "<title>History</title><h2>Offline pages</h2><ul>");
+        if (storage_ready()) storage_list_saved(add_saved, &t);
+        else add(&t, "<li>No SD card</li>");
+        add(&t, "</ul><h2>History</h2><p><a href='" CLEAR_ACTION "'>[Clear history]</a></p><ul>");
         for (int i = 0; i < history_count(); i++) add_links(&t, history_get(i));
         add(&t, "</ul>");
     } else {
         add(&t, "<title>Start</title><h2>ESP32 Browser</h2><form action='" SEARCH_ACTION "'><input name='q'> "
-                "<input type='submit' value='Search'></form><p><b>Bookmarks</b></p><ul>");
+                "<input type='submit' value='Search'><br><select name='engine'>");
+        for (int i = 0; i < ENGINE_COUNT; i++) {
+            char opt[64];
+            snprintf(opt, sizeof(opt), "<option value='%d'%s>%s</option>", i, i == settings.engine ? " selected" : "", ENGINE_NAME[i]);
+            add(&t, opt);
+        }
+        add(&t, "</select> SafeSearch off for images</form><p><b>Bookmarks</b></p><ul>");
         for (int i = 0; i < bookmark_count(); i++) add_links(&t, bookmark_get(i));
         add(&t, "</ul><hr><p>Ctrl+T/W/Tab tabs, Ctrl+L address, F5 reload, Esc stop, Alt+Left/Right<br>"
                 "Ctrl+D bookmark, Ctrl+H history, Ctrl+C/V copy and paste, F2 Wi-Fi, Ctrl+Up/Down brightness, "
@@ -1283,7 +1333,7 @@ static void commit(int ti, page_t *page, const char *url, int nav, int index) {
     snprintf(t->stack[t->pos], URL_MAX, "%s", url);
     t->scroll = 0;
     t->focus = -1;
-    if (nav != NAV_RELOAD && strncmp(url, "about:", 6)) history_add(url, t->page.title);
+    if (nav != NAV_RELOAD && strncmp(url, "about:", 6) && strncmp(url, SAVE_URL, strlen(SAVE_URL))) history_add(url, t->page.title);
     if (ti != active) { dirty |= D_TABS; return; }      // a background tab finished
     hover = -1;
     field_k = NULL;
@@ -1296,9 +1346,11 @@ static void commit(int ti, page_t *page, const char *url, int nav, int index) {
 static void navigate(const char *url, const char *post, int nav, int index) {
     static char u[URL_MAX];                             // url may point into the page being replaced
     snprintf(u, sizeof(u), "%s", url);
+    if (!strncmp(u, SAVE_URL, strlen(SAVE_URL)) && !allow_save) return;     // web pages cannot write to the card
     stop(active);
     status[0] = 0;
     editing_bar = 0;
+    editing_searx = 0;
     vk_open = 0;
     dirty |= D_BAR | D_VIEW;
     char frag[40] = "";
@@ -1318,7 +1370,7 @@ static void navigate(const char *url, const char *post, int nav, int index) {
     pend[active].index = index;
     snprintf(pend[active].url, sizeof(pend[active].url), "%s", u);
     snprintf(pend[active].frag, sizeof(pend[active].frag), "%s", frag);
-    loader_request(active, u, post, proxy_on && !post);
+    loader_request(active, u, post, proxy_on && !post && !strstr(u, ".invalid/"));
     if (!loader_busy(active)) { pend[active].on = 0; snprintf(status, sizeof(status), "Error: loader unavailable"); }
     dirty |= D_TABS;
 }
@@ -1350,7 +1402,9 @@ static void reload(void) { navigate(TAB.url, NULL, NAV_RELOAD, 0); }
 static void search(const char *q) {
     static char enc[600], url[URL_MAX];
     url_encode(q, enc, sizeof(enc));
-    snprintf(url, sizeof(url), ENGINE_URL[settings.engine], enc);
+    if (ENGINE_URL[settings.engine]) snprintf(url, sizeof(url), ENGINE_URL[settings.engine], enc);
+    else snprintf(url, sizeof(url), "%s/search?q=%s&categories=images&engines=google%%20images,bing%%20images,"
+                  "duckduckgo%%20images,qwant%%20images&safesearch=0&format=json", settings.searx, enc);
     navigate(url, NULL, NAV_PUSH, 0);
 }
 
@@ -1358,6 +1412,20 @@ static void go_typed(void) {
     static char url[URL_MAX];
     editing_bar = 0;
     dirty |= D_BAR;
+    if (editing_searx) {
+        editing_searx = 0;
+        vk_open = 0;
+        dirty |= D_VIEW;
+        size_t n = strlen(bar);
+        while (n && bar[n - 1] == '/') bar[--n] = 0;
+        if (!n) snprintf(bar, sizeof(bar), "%s", SEARX_DEFAULT);
+        int has = strstr(bar, "://") != NULL;
+        if (strlen(bar) + (has ? 0 : 8) >= sizeof(settings.searx)) { snprintf(status, sizeof(status), "SearXNG URL too long"); return; }
+        snprintf(settings.searx, sizeof(settings.searx), "%s%.119s", has ? "" : "https://", bar);
+        storage_save_settings();
+        snprintf(status, sizeof(status), "SearXNG URL saved");
+        return;
+    }
     if (!bar[0]) return;
     if (strstr(bar, "://") || !strncmp(bar, "about:", 6)) navigate(bar, NULL, NAV_PUSH, 0);
     else if (strchr(bar, '.') && !strchr(bar, ' ')) {
@@ -1433,6 +1501,13 @@ static void submit(int form, int button) {
     char *body = heap_caps_calloc(1, BODY_MAX, MALLOC_CAP_SPIRAM);
     char *url = heap_caps_malloc(URL_MAX + BODY_MAX, MALLOC_CAP_SPIRAM);
     if (body && url) {
+        for (int i = 0; ours && i < p->nctrls; i++) {
+            const ctrl_t *k = &p->ctrls[i];
+            if (k->form == form && k->type == C_SELECT && k->nopt && !strcmp(k->name, "engine")) {
+                int e = atoi(k->opt_val[k->sel]);
+                if (e >= 0 && e < ENGINE_COUNT && e != settings.engine) { settings.engine = e; storage_save_settings(); }
+            }
+        }
         for (int i = 0; i < p->nctrls; i++) {
             ctrl_t *k = &p->ctrls[i];
             if (k->form != form || !k->name[0]) continue;
@@ -1456,9 +1531,57 @@ static void submit(int form, int button) {
     free(url);
 }
 
+// The image URL carried by the preview page that is showing
+static int preview_image(char *out, size_t n) {
+    const char *p = strncmp(TAB.url, IMGVIEW_URL, strlen(IMGVIEW_URL)) ? NULL : strstr(TAB.url, "?i=");
+    if (!p) return 0;
+    size_t len = 0;
+    for (p += 3; *p && *p != '&' && len + 1 < n; p++) {
+        unsigned v;
+        if (*p == '%' && sscanf(p + 1, "%2x", &v) == 1) { out[len++] = (char)v; p += 2; }
+        else out[len++] = *p == '+' ? ' ' : *p;
+    }
+    out[len] = 0;
+    return 1;
+}
+
+static void save_offline(void) {
+    const page_t *p = &TAB.page;
+    int ok = p->raw && storage_save_page(p->title, TAB.url, p->raw_plain, p->raw, p->raw_len);
+    snprintf(status, sizeof(status), "%s", ok ? "Saved offline (see History)" : !storage_ready() ? "No SD card" : "Cannot save this page");
+    dirty |= D_BAR;
+}
+
 static void follow(const char *link) {
+    static char img[URL_MAX];
     if (link[0] == '#') { jump_anchor(link + 1); return; }
-    if (!strncmp(link, CLEAR_ACTION, strlen(CLEAR_ACTION))) { history_clear(); reload(); return; }
+    // Actions work only on the built-in pages that offer them, never on web pages
+    if (!strncmp(link, DELETE_URL, strlen(DELETE_URL))) {
+        if (!strcmp(TAB.url, "about:history")) { storage_delete_page(link + strlen(DELETE_URL)); reload(); }
+        return;
+    }
+    if (!strncmp(link, COPY_URL, strlen(COPY_URL))) {
+        if (preview_image(img, sizeof(img))) {
+            snprintf(clip, sizeof(clip), "%s", img);
+            snprintf(status, sizeof(status), "Image URL copied");
+            dirty |= D_BAR;
+        }
+        return;
+    }
+    if (!strncmp(link, SAVE_URL, strlen(SAVE_URL))) {
+        const char *q = strstr(TAB.url, "?i=");
+        if (q && !strncmp(TAB.url, IMGVIEW_URL, strlen(IMGVIEW_URL))) {
+            snprintf(img, sizeof(img), "%s%.*s", SAVE_URL, (int)strcspn(q, "&"), q);
+            allow_save = 1;
+            navigate(img, NULL, NAV_PUSH, 0);
+            allow_save = 0;
+        }
+        return;
+    }
+    if (!strncmp(link, CLEAR_ACTION, strlen(CLEAR_ACTION))) {
+        if (!strcmp(TAB.url, "about:history")) { history_clear(); reload(); }
+        return;
+    }
     const char *hash = strchr(link, '#');                   // same page, other section: no reload
     size_t n = hash ? (size_t)(hash - link) : 0;
     if (hash && strlen(TAB.url) == n && !strncmp(link, TAB.url, n)) { jump_anchor(hash + 1); return; }
@@ -1480,7 +1603,14 @@ static void activate(int i) {
             if (p->ctrls[j].type == C_RADIO && p->ctrls[j].form == k->form && !strcmp(p->ctrls[j].name, k->name))
                 p->ctrls[j].checked = 0;
         k->checked = 1;
-    } else if (k->type == C_SELECT && k->nopt) k->sel = (k->sel + 1) % k->nopt;
+    } else if (k->type == C_SELECT && k->nopt) {
+        k->sel = (k->sel + 1) % k->nopt;
+        if (!strcmp(TAB.url, "about:home") && !strcmp(k->name, "engine")) {   // applies at once
+            settings.engine = k->sel;
+            storage_save_settings();
+            dirty |= D_BAR;
+        }
+    }
     else if (k->type == C_SUBMIT) submit(k->form, it->ctrl);
 }
 
@@ -1519,15 +1649,84 @@ static void set_brightness(int delta) {
     if (popover) dirty |= D_VIEW;
 }
 
-static void show_popover(int on) { menu_open = 0; popover = on; pop_sel = 0; hover = -1; dirty |= D_BAR | D_VIEW; }
+static void show_popover(int on) {
+    menu_open = 0;
+    popover = on;
+    pop_sel = 0;
+    hover = -1;
+    if (on) vk_open = 0;                        // the popover reaches into the keyboard's rows
+    dirty |= D_BAR | D_VIEW;
+}
+
+static void set_keyboard(int on);
+
+// Joins the next saved network after the current one that answers
+static void next_wifi(void) {
+    for (int i = 0; i < TAB_MAX; i++) stop(i);
+    wifi_load();
+    int n = wifi_count(), cur = -1;
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+        for (int i = 0; i < n; i++)
+            if (!strcmp((char *)ap.ssid, wifi_get(i)->ssid)) cur = i;
+    int joined = 0;
+    if (!n) snprintf(status, sizeof(status), "No saved networks (F2 adds)");
+    else if (n == 1 && cur == 0) snprintf(status, sizeof(status), "Only one saved network");
+    else {
+        for (int k = 1; k <= n && !joined; k++) {          // k == n retries the current one last
+            const wifi_entry_t *w = wifi_get((cur + k) % n);
+            message("Connecting...", ssid_label(w->ssid));
+            joined = net_connect(w->ssid, w->pass);
+            esp_wifi_set_max_tx_power(WIFI_TX_POWER);
+            if (joined) snprintf(status, sizeof(status), "Wi-Fi: %.32s", ssid_label(w->ssid));
+        }
+        if (!joined) snprintf(status, sizeof(status), "No saved network answered");
+        lcd_wake();                             // no reset, so no black flash
+    }
+    reset_buttons();
+    dirty = D_ALL;
+}
+
+static void cycle_engine(int dir) {
+    settings.engine = (settings.engine + (dir < 0 ? ENGINE_COUNT - 1 : 1)) % ENGINE_COUNT;
+    storage_save_settings();
+    for (int t = 0; t < TAB_MAX; t++) {          // keep open Start pages' selector in step
+        if (!tabs[t].used || strcmp(tabs[t].url, "about:home")) continue;
+        for (int i = 0; i < tabs[t].page.nctrls; i++) {
+            ctrl_t *k = &tabs[t].page.ctrls[i];
+            if (k->type == C_SELECT && settings.engine < k->nopt) k->sel = settings.engine;
+        }
+    }
+    dirty |= D_BAR | D_VIEW;
+}
 
 static void pop_action(int row, int dir) {
-    if (row == 0) { set_brightness(dir * 10); return; }
-    if (row == 1) { settings.dark = !settings.dark; dirty = D_ALL; }
-    else if (row == 2) { settings.engine = (settings.engine + (dir < 0 ? 3 : 1)) % 4; dirty |= D_VIEW; }
-    else if (row == 3) { show_popover(0); lcd_blank(1); return; }
-    else if (row == 4) { show_popover(0); wifi_menu(); return; }
-    else if (row == 5) exit_to_menu();
+    switch (row) {
+        case P_BRIGHT: set_brightness(dir * 10); return;
+        case P_THEME: settings.dark = !settings.dark; dirty = D_ALL; break;
+        case P_SEARCH: cycle_engine(dir); return;
+        case P_ZOOM:
+            settings.zoom = !settings.zoom;
+            page_zoom = settings.zoom;
+            storage_save_settings();
+            // lay the page out again; a form result or a save is not repeated
+            if (strncmp(TAB.url, SAVE_URL, strlen(SAVE_URL))) reload();
+            return;
+        case P_NEXT: show_popover(0); next_wifi(); return;
+        case P_SAVE: show_popover(0); save_offline(); return;
+        case P_SEARX:
+            show_popover(0);
+            editing_bar = 1;
+            editing_searx = 1;
+            snprintf(bar, sizeof(bar), "%s", settings.searx);
+            bar_c = strlen(bar);
+            set_keyboard(1);
+            return;
+        case P_OFF: show_popover(0); lcd_blank(1); return;
+        case P_SETUP: show_popover(0); wifi_menu(); return;
+        case P_EXIT: exit_to_menu(); return;
+        default: return;
+    }
     storage_save_settings();
 }
 
@@ -1538,7 +1737,7 @@ static void toggle_bookmark(void) {
 }
 
 // ---------- input ----------
-static void focus_bar(void) { show_popover(0); editing_bar = 1; bar[0] = 0; bar_c = 0; dirty |= D_BAR; }
+static void focus_bar(void) { show_popover(0); editing_bar = 1; editing_searx = 0; bar[0] = 0; bar_c = 0; dirty |= D_BAR; }
 
 // The focused text control, or NULL
 static ctrl_t *text_field(void) {
@@ -1581,8 +1780,8 @@ static void on_key(const ps2_event_t *e) {
         if (e->hid == 0x29) show_popover(0);
         else if (e->hid == 0x52 && pop_sel > 0) pop_sel--;
         else if (e->hid == 0x51 && pop_sel < POP_ROWS - 1) pop_sel++;
-        else if (e->hid == 0x50 && pop_sel < 3) pop_action(pop_sel, -1);
-        else if (e->hid == 0x4F && pop_sel < 3) pop_action(pop_sel, 1);
+        else if (e->hid == 0x50 && pop_sel <= P_ZOOM) pop_action(pop_sel, -1);
+        else if (e->hid == 0x4F && pop_sel <= P_ZOOM) pop_action(pop_sel, 1);
         else if (e->hid == 0x28 || e->hid == 0x58) pop_action(pop_sel, 1);
         dirty |= D_VIEW;
         return;
@@ -1664,13 +1863,14 @@ static void open_menu(void) {
 }
 
 static void menu_click(void) {
-    int row = hit(menu_x, menu_y + 1, MENU_W, 4 * 14) ? (my - menu_y - 1) / 14 : -1;
+    int row = hit(menu_x, menu_y + 1, MENU_W, MENU_ROWS * 14) ? (my - menu_y - 1) / 14 : -1;
     menu_open = 0;
     dirty |= D_VIEW;
     if (row == 0) { if (menu_link[0]) follow(menu_link); }
     else if (row == 1) snprintf(clip, sizeof(clip), "%s", menu_link[0] && menu_link[0] != '#' ? menu_link : TAB.url);
     else if (row == 2) reload();
     else if (row == 3) go_back(-1);
+    else if (row == 4) save_offline();
 }
 
 static void click(void) {
@@ -1684,10 +1884,10 @@ static void click(void) {
         return;
     }
     if (popover) {
-        if (hit(POP_X, BAR_H + 2, POP_W, POP_ROWS * 20)) {
-            pop_sel = (my - BAR_H - 2) / 20;
+        if (hit(POP_X, BAR_H + 2, POP_W, POP_ROWS * ROW_H)) {
+            pop_sel = (my - BAR_H - 2) / ROW_H;
             dirty |= D_VIEW;
-            pop_action(pop_sel, pop_sel == 0 && mx < POP_X + 8 + 17 * 6 ? -1 : 1);
+            pop_action(pop_sel, pop_sel == P_BRIGHT && mx < POP_X + 8 + 17 * 6 ? -1 : 1);
             return;
         }
         if (mx >= POP_X && my >= BAR_H && my < BAR_H + POP_H) return;
@@ -1705,7 +1905,8 @@ static void click(void) {
         if (hit(0, TAB_H, 21, TOOL_H)) go_back(-1);
         else if (hit(21, TAB_H, 21, TOOL_H)) go_back(1);
         else if (hit(42, TAB_H, 22, TOOL_H)) { if (pend[active].on) stop(active); else reload(); }
-        else if (hit(64, TAB_H, 169, TOOL_H)) { focus_bar(); set_keyboard(1); }
+        else if (hit(212, TAB_H, 21, TOOL_H)) cycle_engine(1);
+        else if (hit(64, TAB_H, 148, TOOL_H)) { focus_bar(); set_keyboard(1); }
         else if (hit(233, TAB_H, 22, TOOL_H)) set_keyboard(!vk_open);
         else if (hit(255, TAB_H, 22, TOOL_H)) toggle_bookmark();
         else if (hit(277, TAB_H, 21, TOOL_H)) navigate("about:history", NULL, NAV_PUSH, 0);
@@ -1819,6 +2020,7 @@ static void browser_task(void *arg) {
     }
     step(1);
     storage_init();                                  // a missing card just returns
+    page_zoom = settings.zoom;
     lcd_brightness_step(settings.brightness - lcd_brightness_step(0));
     vTaskDelay(pdMS_TO_TICKS(400));                  // devices need time after power-on
     step(2);

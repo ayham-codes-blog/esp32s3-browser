@@ -12,6 +12,15 @@ enum { C_TEXT, C_PASSWORD, C_HIDDEN, C_CHECKBOX, C_RADIO, C_SUBMIT, C_SELECT, C_
 #define MAX_FORMS 16
 #define MAX_OPTS  48
 
+#define ST_ZOOM 8                     // item style bit: draw at 1.25x
+extern int page_zoom;                 // 1 = lay new pages out at 1.25x
+// Pseudo hosts for built-in pages; they never reach the network
+#define IMGVIEW_URL "https://image.invalid/"
+#define SAVE_URL    "https://save.invalid/"
+#define SAVED_URL   "https://saved.invalid/"
+#define COPY_URL    "https://copy.invalid/"
+#define DELETE_URL  "https://delete.invalid/"
+
 typedef struct { uint8_t *base; size_t size, used; } arena_t;
 
 typedef struct {
@@ -46,6 +55,9 @@ typedef struct {
     int height;
     uint16_t bg;
     char title[64];
+    char *raw;                        // PSRAM copy of the laid-out source, for Save page offline
+    size_t raw_len;
+    uint8_t raw_plain;
 } page_t;
 
 void *arena_alloc(arena_t *a, size_t n);
