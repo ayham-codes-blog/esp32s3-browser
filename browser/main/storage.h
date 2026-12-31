@@ -12,8 +12,18 @@ extern settings_t settings;
 
 void storage_init(void);                        // mount, then load or seed everything
 int  storage_ready(void);                       // 1 if the card is usable
-int  storage_read_wifi(char *ssid, char *pass); // optional /sdcard/wifi.txt: SSID line, password line
 void storage_save_settings(void);
+
+// Saved networks: /sdcard/wifi.txt, or RAM only without a card. Alternating SSID and password lines;
+// blank lines and # comments are skipped, and an open network has "-" as its password line.
+#define WIFI_MAX 6
+typedef struct { char ssid[33], pass[64]; } wifi_entry_t;
+void wifi_load(void);
+void wifi_save(void);
+int  wifi_count(void);
+const wifi_entry_t *wifi_get(int i);
+int  wifi_upsert(const char *ssid, const char *pass);    // "" keeps a known password; 0 = list full
+void wifi_remove(const char *ssid);
 
 int  bookmark_count(void);
 const entry_t *bookmark_get(int i);

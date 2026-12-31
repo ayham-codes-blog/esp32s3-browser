@@ -15,14 +15,14 @@
 
 #define ARENA_MAX (1536 * 1024)
 
-typedef struct { char url[URL_MAX]; char *post; int proxied; unsigned seq; } job_t;
+typedef struct { char url[URL_MAX]; char *post; int proxied; unsigned seq, order; } job_t;
 
 static SemaphoreHandle_t lock;
 static TaskHandle_t task;
-static job_t *pending, *job;
-static load_result_t *work, *done;
-static unsigned latest, running;                // request numbers
-static int have_pending, have_done, active;
+static job_t *pending, *job;                    // pending[LOADER_TABS]
+static load_result_t *work, *done;              // done[LOADER_TABS]
+static int have_pending[LOADER_TABS], have_done[LOADER_TABS], running = -1;
+static unsigned latest[LOADER_TABS], order;
 
 int page_make(page_t *p, const char *html, size_t len, const char *base, int plain, image_cb_t img) {
     memset(p, 0, sizeof(*p));
@@ -102,14 +102,19 @@ out:
 
 static void worker(void *arg) {
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         xSemaphoreTake(lock, portMAX_DELAY);
-        if (!have_pending) { xSemaphoreGive(lock); continue; }
-        *job = *pending;
-        pending->post = NULL;
-        have_pending = 0;
-        running = job->seq;
-        active = 1;
+        int tab = -1;
+        for (int i = 0; i < LOADER_TABS; i++)
+            if (have_pending[i] && (tab < 0 || pending[i].order < pending[tab].order)) tab = i;
+        if (tab < 0) {
+            xSemaphoreGive(lock);
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        *job = pending[tab];
+        pending[tab].post = NULL;
+        have_pending[tab] = 0;
+        running = tab;
         cancel_load = false;
         xSemaphoreGive(lock);
 
@@ -118,10 +123,11 @@ static void worker(void *arg) {
         job->post = NULL;
 
         xSemaphoreTake(lock, portMAX_DELAY);
-        active = 0;
-        if (running == latest) {
-            *done = *work;
-            have_done = 1;
+        running = -1;
+        if (job->seq == latest[tab]) {              // not stopped or replaced meanwhile
+            work->tab = tab;
+            done[tab] = *work;
+            have_done[tab] = 1;
         } else if (work->ok) {
             page_free(&work->page);
         }
@@ -129,28 +135,28 @@ static void worker(void *arg) {
     }
 }
 
-// Call with the lock held: forgets everything older than the next request
-static void supersede(void) {
-    latest++;
-    cancel_load = true;
-    free(pending->post);
-    pending->post = NULL;
-    have_pending = 0;
-    if (have_done && done->ok) page_free(&done->page);
-    have_done = 0;
+// Call with the lock held: forgets this tab's earlier request
+static void supersede(int tab) {
+    latest[tab]++;
+    if (running == tab) cancel_load = true;
+    free(pending[tab].post);
+    pending[tab].post = NULL;
+    have_pending[tab] = 0;
+    if (have_done[tab] && done[tab].ok) page_free(&done[tab].page);
+    have_done[tab] = 0;
 }
 
 void loader_start(void) {
     lock = xSemaphoreCreateMutex();
-    pending = heap_caps_calloc(1, sizeof(*pending), MALLOC_CAP_SPIRAM);
+    pending = heap_caps_calloc(LOADER_TABS, sizeof(*pending), MALLOC_CAP_SPIRAM);
     job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_SPIRAM);
     work = heap_caps_calloc(1, sizeof(*work), MALLOC_CAP_SPIRAM);
-    done = heap_caps_calloc(1, sizeof(*done), MALLOC_CAP_SPIRAM);
+    done = heap_caps_calloc(LOADER_TABS, sizeof(*done), MALLOC_CAP_SPIRAM);
     if (!lock || !pending || !job || !work || !done ||
         xTaskCreatePinnedToCore(worker, "loader", 24576, NULL, 1, &task, 1) != pdPASS) task = NULL;
 }
 
-void loader_request(const char *url, const char *post, int proxied) {
+void loader_request(int tab, const char *url, const char *post, int proxied) {
     if (!task) return;
     char *copy = NULL;
     if (post) {
@@ -160,36 +166,39 @@ void loader_request(const char *url, const char *post, int proxied) {
         memcpy(copy, post, n);
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    supersede();
-    snprintf(pending->url, sizeof(pending->url), "%s", url);
-    pending->post = copy;
-    pending->proxied = proxied;
-    pending->seq = latest;
-    have_pending = 1;
+    supersede(tab);
+    job_t *p = &pending[tab];
+    snprintf(p->url, sizeof(p->url), "%s", url);
+    p->post = copy;
+    p->proxied = proxied;
+    p->seq = latest[tab];
+    p->order = ++order;
+    have_pending[tab] = 1;
     xSemaphoreGive(lock);
     xTaskNotifyGive(task);
 }
 
-void loader_cancel(void) {
+void loader_cancel(int tab) {
     if (!task) return;
     xSemaphoreTake(lock, portMAX_DELAY);
-    supersede();
+    supersede(tab);
     xSemaphoreGive(lock);
 }
 
-int loader_busy(void) {
+int loader_busy(int tab) {
     if (!task) return 0;
     xSemaphoreTake(lock, portMAX_DELAY);
-    int busy = have_pending || (active && running == latest);
+    int busy = have_pending[tab] || (running == tab && !cancel_load);
     xSemaphoreGive(lock);
     return busy;
 }
 
 int loader_poll(load_result_t *out) {
     if (!task) return 0;
+    int got = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
-    int got = have_done;
-    if (got) { *out = *done; have_done = 0; }
+    for (int i = 0; i < LOADER_TABS && !got; i++)
+        if (have_done[i]) { *out = done[i]; have_done[i] = 0; got = 1; }
     xSemaphoreGive(lock);
     return got;
 }

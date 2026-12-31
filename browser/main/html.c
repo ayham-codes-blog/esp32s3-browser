@@ -9,7 +9,8 @@
 #include "font.h"
 #include "html.h"
 
-#define VIEW_W 320
+#define VIEW_W 314                     // the scrollbar takes the right edge
+#define LINE_H 10                      // glyph rows 2..11 of the 6x12 font
 #define PAD 4
 #define DEPTH 40
 #define MAX_RULES 128
@@ -338,7 +339,7 @@ static void word(ctx_t *c, const char *s, int n) {
         it->bg = st->bg;
         it->style = st->style;
         it->scale = st->scale;
-        place(c, it, k * cw, 12 * st->scale);
+        place(c, it, k * cw, LINE_H * st->scale);
         s += k;
         n -= k;
     }
@@ -355,7 +356,7 @@ static void text_run(ctx_t *c, const char *s, const char *end) {
             if (ch == '\n') {
                 if (n) word(c, w, n);
                 n = 0;
-                if (!c->line_h) c->line_h = 12;
+                if (!c->line_h) c->line_h = LINE_H;
                 flush_line(c);
                 continue;
             }
@@ -461,7 +462,7 @@ static void add_anchor(ctx_t *c, const char *id) {
 static void meta_refresh(ctx_t *c, const char *a, const char *ae) {
     char eq[16], v[URL_MAX], url[URL_MAX];
     if (!attr(a, ae, "http-equiv", eq, sizeof(eq)) || strcasecmp(eq, "refresh")) return;
-    if (!attr(a, ae, "content", v, sizeof(v)) || atoi(v) > 5) return;     // long delays are page reloads
+    if (!attr(a, ae, "content", v, sizeof(v)) || atoi(v) > 5 || atoi(v) < 2) return;   // long = page reload, < 2 s = bounce
     const char *s = v;
     while (*s && strncasecmp(s, "url=", 4)) s++;
     if (!*s) return;
@@ -571,7 +572,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
     st.block = (uint8_t)block;
 
     if (!strcmp(tag, "br")) {
-        if (!st.hidden) { if (!c->line_h) c->line_h = 12; flush_line(c); }
+        if (!st.hidden) { if (!c->line_h) c->line_h = LINE_H; flush_line(c); }
         return after;
     }
     if (in_list(tag, VOIDS)) {

@@ -19,7 +19,7 @@ enum { PS2_EV_KEY = 1, PS2_EV_MOUSE = 2 };
 #define PS2_PROBE_MS  1500    // idle time between hot-plug checks
 #define PS2_GONE_MS   300     // clock held low this long means the socket is empty
 #define PS2_RETRY_MS  3000    // wait after a failed identify
-#define PS2_BTN_MS    15      // a button state must hold this long (longer than one 10 ms frame)
+#define PS2_BTN_MS    20      // a button state must hold this long (longer than one 10 ms frame)
 
 typedef struct {
     uint8_t type;
@@ -340,14 +340,17 @@ static int ps2_poll(ps2_event_t *e) {
             if (p->pkt_n < p->packet_len) continue;
             p->pkt_n = 0;
             p->last_byte = 0;
+            if (p->packet_len == 4) {
+                int z = p->id == 4 ? ((p->pkt[3] & 0x0F) ^ 8) - 8 : (int8_t)p->pkt[3];
+                // A real wheel step is small: anything else means the packet is out of step, so drop
+                // all of it (its buttons and motion are garbage too)
+                if (z > 8 || z < -8) continue;
+                e->wheel = z > 0 ? 1 : z < 0 ? -1 : 0;
+            }
             e->type = PS2_EV_MOUSE;
             e->buttons = ps2_debounce(p, p->pkt[0] & 7, p->rx_ms);
             e->dx = (int)p->pkt[1] - ((p->pkt[0] & 0x10) ? 256 : 0);
             e->dy = -((int)p->pkt[2] - ((p->pkt[0] & 0x20) ? 256 : 0));
-            if (p->packet_len == 4) {
-                int z = p->id == 4 ? ((p->pkt[3] & 0x0F) ^ 8) - 8 : (int8_t)p->pkt[3];
-                e->wheel = z > 0 ? 1 : z < 0 ? -1 : 0;
-            }
             if (e->dx || e->dy || e->wheel || (p->pkt[0] & 7)) ps2_input_count++;
             return 1;
         }

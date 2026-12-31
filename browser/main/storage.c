@@ -127,6 +127,7 @@ void storage_init(void) {
     hist = heap_caps_calloc(HISTORY_MAX, sizeof(entry_t), MALLOC_CAP_SPIRAM);
     if (!marks || !hist) return;
     mount();
+    wifi_load();
     load_settings();
     nmarks = load_list(DIR_ "/bookmarks.txt", marks, BOOKMARK_MAX);
     if (nmarks < 0) {                           // first run, or no card
@@ -140,21 +141,66 @@ void storage_init(void) {
 
 int storage_ready(void) { return ready; }
 
-int storage_read_wifi(char *ssid, char *pass) {
-    FILE *f = ready ? fopen("/sdcard/wifi.txt", "r") : NULL;
-    if (!f) return 0;
-    char a[100] = "", b[100] = "";
-    if (!fgets(a, sizeof(a), f)) a[0] = 0;
-    if (!fgets(b, sizeof(b), f)) b[0] = 0;
-    fclose(f);
-    chomp(a);
-    chomp(b);
-    char *s = !strncmp(a, "\xEF\xBB\xBF", 3) ? a + 3 : a;     // Notepad BOM
-    if (!s[0] || strlen(s) > 32 || strlen(b) > 63) return 0;
-    strcpy(ssid, s);
-    strcpy(pass, b);
-    memset(b, 0, sizeof(b));
+static wifi_entry_t wifi[WIFI_MAX];                 // internal RAM
+static int nwifi;
+
+int wifi_count(void) { return nwifi; }
+const wifi_entry_t *wifi_get(int i) { return &wifi[i]; }
+
+static int wifi_find(const char *ssid) {
+    for (int i = 0; i < nwifi; i++)
+        if (!strcmp(wifi[i].ssid, ssid)) return i;
+    return -1;
+}
+
+int wifi_upsert(const char *ssid, const char *pass) {
+    int i = wifi_find(ssid);
+    if (i < 0) {
+        if (nwifi == WIFI_MAX) return 0;
+        i = nwifi++;
+        snprintf(wifi[i].ssid, sizeof(wifi[i].ssid), "%s", ssid);
+        wifi[i].pass[0] = 0;
+    } else if (!pass[0]) return 1;
+    snprintf(wifi[i].pass, sizeof(wifi[i].pass), "%s", pass);
     return 1;
+}
+
+void wifi_remove(const char *ssid) {
+    int i = wifi_find(ssid);
+    if (i < 0) return;
+    memmove(&wifi[i], &wifi[i + 1], (size_t)(nwifi - i - 1) * sizeof(wifi[0]));
+    memset(&wifi[--nwifi], 0, sizeof(wifi[0]));
+}
+
+// Next line that is not blank or a comment
+static int wifi_line(FILE *f, char *s, int cap) {
+    while (fgets(s, cap, f)) {
+        if (!strncmp(s, "\xEF\xBB\xBF", 3)) memmove(s, s + 3, strlen(s + 3) + 1);    // Notepad BOM
+        chomp(s);
+        if (s[0] && s[0] != '#') return 1;
+    }
+    return 0;
+}
+
+void wifi_load(void) {
+    FILE *f = ready ? fopen("/sdcard/wifi.txt", "r") : NULL;
+    if (!f) return;                                 // keep what is in RAM
+    char a[100], b[100];
+    nwifi = 0;
+    while (nwifi < WIFI_MAX && wifi_line(f, a, sizeof(a))) {
+        if (!wifi_line(f, b, sizeof(b)) || !strcmp(b, "-")) b[0] = 0;
+        if (strlen(a) <= 32 && strlen(b) <= 63) wifi_upsert(a, b);
+    }
+    memset(b, 0, sizeof(b));
+    fclose(f);
+}
+
+void wifi_save(void) {
+    FILE *f = begin_save();
+    if (!f) return;
+    for (int i = 0; i < nwifi; i++)
+        fprintf(f, "%s\n%s\n", wifi[i].ssid, wifi[i].pass[0] ? wifi[i].pass : "-");
+    end_save(f, "/sdcard/wifi.txt");
 }
 
 int bookmark_count(void) { return nmarks > 0 ? nmarks : 0; }

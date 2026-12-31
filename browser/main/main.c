@@ -1,5 +1,6 @@
 // browser/main/main.c
 #include <errno.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,8 +29,10 @@
 #include "esp_wifi.h"
 #include "lwip/sockets.h"
 
-#define BAR_H 36                                                // tab strip + toolbar
-#define VIEW_H (LCD_H - BAR_H)
+#define BAR_H 32                                                // tab strip + toolbar
+#define VK_H  56                                                // on-screen keyboard
+#define VK_Y  (LCD_H - VK_H)
+#define VIEW_H (LCD_H - BAR_H - (vk_open ? VK_H : 0))
 #define BODY_MAX 4096
 #define LOOP_TICKS (pdMS_TO_TICKS(8) ? pdMS_TO_TICKS(8) : 1)   // one tick (10 ms) at the default 100 Hz
 #define WIFI_TX_POWER 40                                        // quarter-dBm units
@@ -39,6 +42,9 @@ static int mx = LCD_W / 2, my = LCD_H / 2, have_mouse, buttons;
 static int armed_buttons;                   // pressed on this screen, waiting for release
 static int press_x, press_y;                // where the left button went down
 static int reveal;                          // F1: show password characters
+static int vk_open, vk_shift, vk_sym;       // on-screen keyboard
+static char clip[URL_MAX];                  // clipboard, RAM only
+static int64_t right_down;                  // when the right button went down
 
 static void show(void) { lcd_present(have_mouse ? mx : -1, my); }          // whole frame
 static void move_pointer(void) { lcd_cursor(have_mouse ? mx : -1, my); }    // pointer boxes only
@@ -187,6 +193,7 @@ static int mouse_event(const ps2_event_t *e) {
     int down = e->buttons & ~buttons, up = buttons & ~e->buttons;
     buttons = e->buttons;
     if (down & 1) { press_x = mx; press_y = my; }
+    if (down & 2) right_down = esp_timer_get_time();
     armed_buttons |= down;
     int clicked = up & armed_buttons;
     armed_buttons &= ~up;
@@ -223,7 +230,73 @@ static int hotplug(void) {
     return 1;
 }
 
-// ---------- Tablet Setup: temporary WPA2 AP + captive portal ----------
+// ---------- clipboard and on-screen keyboard ----------
+static void paste_into(char *dst, size_t cap, size_t *c) {
+    size_t n = strlen(dst), add = strlen(clip);
+    if (*c > n) *c = n;
+    if (n + add >= cap) add = cap - n - 1;
+    memmove(dst + *c + add, dst + *c, n - *c + 1);
+    memcpy(dst + *c, clip, add);
+    *c += add;
+}
+
+// Four rows of 14 px. Letter rows have ten 32 px cells.
+static const char *const VK_ABC[3] = { "qwertyuiop", "asdfghjkl/", "zxcvbnm." };
+static const char *const VK_SYM[3] = { "1234567890", "-_:;()$&@?", "!,'\"#%=+" };
+static const struct { const char *label; int x, w; } VK_LAST[] = {
+    { "123", 0, 40 }, { "Copy", 40, 40 }, { "Paste", 80, 48 }, { "Space", 128, 88 },
+    { "Enter", 216, 56 }, { "Hide", 272, 48 } };
+
+static void vk_cell(int x, int y, int w, const char *label, int n, int lit) {
+    lcd_fill(x + 1, y + 1, w - 2, 12, lit ? RGB565(0xF2, 0xB8, 0x4B) : RGB565(0x3A, 0x42, 0x4F));
+    lcd_text(x + (w - n * 6) / 2, y + 1, label, n, lit ? 0 : RGB565(0xE2, 0xE6, 0xEC), 1, 0);
+}
+
+static void vk_draw(void) {
+    lcd_fill(0, VK_Y, LCD_W, VK_H, RGB565(0x1E, 0x23, 0x2B));
+    for (int r = 0; r < 3; r++) {
+        const char *keys = vk_sym ? VK_SYM[r] : VK_ABC[r];
+        int first = r == 2;                             // row 3 starts after Shift
+        for (int i = 0; keys[i]; i++) {
+            char ch = vk_shift && !vk_sym ? (char)toupper((unsigned char)keys[i]) : keys[i];
+            vk_cell((i + first) * 32, VK_Y + r * 14, 32, &ch, 1, 0);
+        }
+    }
+    vk_cell(0, VK_Y + 28, 32, "^", 1, vk_shift);
+    vk_cell(288, VK_Y + 28, 32, "<x", 2, 0);
+    for (int i = 0; i < 6; i++) {
+        const char *l = i == 0 && vk_sym ? "abc" : VK_LAST[i].label;
+        vk_cell(VK_LAST[i].x, VK_Y + 42, VK_LAST[i].w, l, (int)strlen(l), 0);
+    }
+}
+
+// A left click on the keyboard: 1 = *e is the key it stands for, 2 = used up, 0 = not on the keyboard
+static int vk_click(ps2_event_t *e) {
+    if (!vk_open || my < VK_Y || press_y < VK_Y) return 0;
+    int r = (my - VK_Y) / 14, i = mx / 32;
+    memset(e, 0, sizeof(*e));
+    e->type = PS2_EV_KEY;
+    if (r < 3) {
+        const char *keys = vk_sym ? VK_SYM[r] : VK_ABC[r];
+        if (r == 2 && i == 0) { vk_shift = !vk_shift; return 2; }
+        if (r == 2 && i == 9) { e->hid = 0x2A; return 1; }
+        if (r == 2) i--;
+        if (i >= (int)strlen(keys)) return 2;
+        e->ch = vk_shift && !vk_sym ? (char)toupper((unsigned char)keys[i]) : keys[i];
+        vk_shift = 0;
+        return 1;
+    }
+    int k = 0;
+    while (k < 5 && mx >= VK_LAST[k].x + VK_LAST[k].w) k++;
+    if (k == 0) { vk_sym = !vk_sym; return 2; }
+    if (k == 1 || k == 2) { e->hid = k == 1 ? 0x06 : 0x19; e->mods = PS2_MOD_CTRL; }
+    else if (k == 3) e->ch = ' ';
+    else if (k == 4) e->hid = 0x28;
+    else { vk_open = 0; return 2; }
+    return 1;
+}
+
+// ---------- Wi-Fi Setup: temporary WPA2 AP + captive portal ----------
 #define AP_NAME "ESP32-Browser-Setup"
 #define AP_IP   "192.168.4.1"
 #define AP_PASS "12345678"                              // fixed, so it works even if the panel is white
@@ -235,8 +308,8 @@ _Static_assert(CONFIG_HTTPD_MAX_URI_LEN >= 1024, "add CONFIG_HTTPD_MAX_URI_LEN=1
 
 static char (*portal_nets)[33];
 static int portal_count;
-// [0] primary, [1] optional backup. RAM only, wiped when the login screen is left.
-static struct { char ssid[2][33], pass[2][64]; } creds;
+// What the form asked for. Filled by the server task, applied and wiped by the UI task.
+static struct { char ssid[WIFI_MAX][33], pass[WIFI_MAX][64], drop[WIFI_MAX][33]; } form;
 static volatile int portal_done;
 
 // Nothing usable to connect to: empty, or only '?' / control characters
@@ -267,28 +340,6 @@ static void send_escaped(httpd_req_t *req, const char *s) {
     }
 }
 
-// One network block; k and pk are the form field names of the name and password
-static void send_network(httpd_req_t *req, const char *title, char k, char pk, const char *required) {
-    char h[420];
-    snprintf(h, sizeof(h),
-        "<h3>%s</h3>Networks found<select onchange=\"document.getElementById('%c').value=this.value\">"
-        "<option value=''>Hidden / other (type below)</option>", title, k);
-    httpd_resp_sendstr_chunk(req, h);
-    for (int i = 0; i < portal_count; i++) {
-        if (unnamed_ssid(portal_nets[i])) continue;
-        httpd_resp_sendstr_chunk(req, "<option value=\"");
-        send_escaped(req, portal_nets[i]);
-        httpd_resp_sendstr_chunk(req, "\">");
-        send_escaped(req, portal_nets[i]);
-        httpd_resp_sendstr_chunk(req, "</option>");
-    }
-    snprintf(h, sizeof(h),
-        "</select>Network name<input id=%c name=%c maxlength=32 %s autocapitalize=off autocorrect=off>"
-        "Password (empty if open)<input id=%c name=%c class=pw type=password maxlength=63 "
-        "autocapitalize=off autocorrect=off>", k, k, required, pk, pk);
-    httpd_resp_sendstr_chunk(req, h);
-}
-
 static esp_err_t portal_get(httpd_req_t *req) {
     char host[32] = "";
     httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
@@ -302,14 +353,35 @@ static esp_err_t portal_get(httpd_req_t *req) {
     httpd_resp_sendstr_chunk(req,
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
         "<title>ESP32 Wi-Fi</title><style>:root{color-scheme:light dark}body{font:18px sans-serif;max-width:26em;"
-        "margin:auto;padding:1em}input:not([type=checkbox]),select,button{box-sizing:border-box;width:100%;"
-        "font:inherit;padding:.5em;margin:.3em 0 1em}</style><h2>Wi-Fi setup</h2>"
-        "<form method=post action=/save accept-charset=utf-8>");
-    send_network(req, "Network 1 (SSID 1 / Password 1)", 's', 'p', "required");
-    send_network(req, "Backup network 2 (optional)", 't', 'q', "");
+        "margin:auto;padding:1em}input:not([type=checkbox]),button{box-sizing:border-box;width:100%;"
+        "font:inherit;padding:.5em;margin:.3em 0}summary{padding:.6em 0}</style><h2>Wi-Fi Setup</h2>"
+        "<form method=post action=/save accept-charset=utf-8><datalist id=nets>");
+    for (int i = 0; i < portal_count; i++) {
+        if (unnamed_ssid(portal_nets[i])) continue;
+        httpd_resp_sendstr_chunk(req, "<option value=\"");
+        send_escaped(req, portal_nets[i]);
+        httpd_resp_sendstr_chunk(req, "\">");
+    }
+    httpd_resp_sendstr_chunk(req, "</datalist>");
+    if (wifi_count()) httpd_resp_sendstr_chunk(req, "<h3>Saved networks</h3>");
+    char h[400];
+    for (int i = 0; i < wifi_count(); i++) {
+        httpd_resp_sendstr_chunk(req, "<p><label>");
+        send_escaped(req, wifi_get(i)->ssid);
+        snprintf(h, sizeof(h), " <input type=checkbox name=r%d value=1> Remove</label></p>", i);
+        httpd_resp_sendstr_chunk(req, h);
+    }
+    httpd_resp_sendstr_chunk(req, "<h3>Add or update</h3>");
+    for (int i = 0; i < WIFI_MAX; i++) {
+        snprintf(h, sizeof(h),
+            "%sSSID<input name=s%d list=nets maxlength=32 autocapitalize=off autocorrect=off>Password"
+            "<input name=p%d type=password maxlength=63 autocapitalize=off autocorrect=off>%s",
+            i ? "<details><summary>+ Add another network</summary>" : "", i, i, i ? "</details>" : "");
+        httpd_resp_sendstr_chunk(req, h);
+    }
     httpd_resp_sendstr_chunk(req,
-        "<label><input type=checkbox onclick=\"for(const e of document.querySelectorAll('.pw'))"
-        "e.type=this.checked?'text':'password'\"> Show passwords</label><button>Connect</button></form>");
+        "<p>Leave a saved network's password empty to keep it. Empty means open for a new one. "
+        "Up to 6 networks.</p><button>Save and connect</button></form>");
     return httpd_resp_sendstr_chunk(req, NULL);
 }
 
@@ -318,12 +390,12 @@ static int hexval(char c) {
 }
 
 // Decodes one x-www-form-urlencoded value. 0 = missing, malformed or too long.
-static int form_value(const char *body, char key, char *out, size_t cap) {
+static int form_value(const char *body, const char *key, char *out, size_t cap) {
     const char *p = body;
-    while (p && !(p[0] == key && p[1] == '=')) { p = strchr(p, '&'); if (p) p++; }
+    size_t kl = strlen(key), n = 0;
+    while (p && !(!strncmp(p, key, kl) && p[kl] == '=')) { p = strchr(p, '&'); if (p) p++; }
     if (!p) return 0;
-    size_t n = 0;
-    for (p += 2; *p && *p != '&'; p++) {
+    for (p += kl + 1; *p && *p != '&'; p++) {
         char c = *p == '+' ? ' ' : *p;
         if (*p == '%') {
             int hi = hexval(p[1]), lo = hi < 0 ? -1 : hexval(p[2]);
@@ -350,27 +422,41 @@ static esp_err_t portal_post(httpd_req_t *req) {
         remaining -= r;
     }
     body[got] = 0;
-    char ssid[2][33], pass[2][64];
-    memset(ssid, 0, sizeof(ssid));
-    memset(pass, 0, sizeof(pass));
-    int ok = !portal_done &&
-             form_value(body, 's', ssid[0], sizeof(ssid[0])) && ssid[0][0] &&
-             form_value(body, 'p', pass[0], sizeof(pass[0])) &&
-             form_value(body, 't', ssid[1], sizeof(ssid[1])) &&
-             form_value(body, 'q', pass[1], sizeof(pass[1]));
-    if (ok && !ssid[1][0]) memset(pass[1], 0, sizeof(pass[1]));     // autofill without a backup name
-    for (int i = 0; ok && i < 2; i++)
-        if (pass[i][0] && strlen(pass[i]) < 8) ok = 0;
-    memset(body, 0, sizeof(body));
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    if (ok) {
-        memcpy(creds.ssid, ssid, sizeof(ssid));
-        memcpy(creds.pass, pass, sizeof(pass));
+    int ok = !portal_done;
+    memset(&form, 0, sizeof(form));
+    for (int i = 0; ok && i < WIFI_MAX; i++) {
+        char k[3] = { 's', (char)('0' + i), 0 }, v[2];
+        ok = form_value(body, k, form.ssid[i], sizeof(form.ssid[i]));
+        k[0] = 'p';
+        ok = ok && form_value(body, k, form.pass[i], sizeof(form.pass[i]));
+        size_t n = strlen(form.pass[i]);
+        if (!form.ssid[i][0]) memset(form.pass[i], 0, sizeof(form.pass[i]));    // browser autofill
+        else if ((n && n < 8) || form.ssid[i][0] == '#' || form.pass[i][0] == '#') ok = 0;
+        k[0] = 'r';
+        if (i < wifi_count() && form_value(body, k, v, sizeof(v)))
+            snprintf(form.drop[i], sizeof(form.drop[i]), "%s", wifi_get(i)->ssid);
     }
-    memset(pass, 0, sizeof(pass));
-    if (!ok) return httpd_resp_sendstr(req, "Name: 1-32 bytes. Password: empty or 8-63. <a href=/>Back</a>");
+    memset(body, 0, sizeof(body));
+    if (!ok) {
+        memset(&form, 0, sizeof(form));
+        return httpd_resp_sendstr(req, "SSID: 1-32 bytes. Password: empty or 8-63. Neither may start with #. "
+                                       "<a href=/>Back</a>");
+    }
     portal_done = 1;
-    return httpd_resp_sendstr(req, "Received. The ESP32 is connecting; you can leave this network.");
+    return httpd_resp_sendstr(req, "Saved. The ESP32 is connecting; you can leave this network.");
+}
+
+// Applies the form to the saved list and writes wifi.txt. Returns how many networks did not fit.
+static int apply_form(void) {
+    int full = 0;
+    for (int i = 0; i < WIFI_MAX; i++)
+        if (form.drop[i][0]) wifi_remove(form.drop[i]);
+    for (int i = 0; i < WIFI_MAX; i++)
+        if (form.ssid[i][0] && !wifi_upsert(form.ssid[i], form.pass[i])) full++;
+    memset(&form, 0, sizeof(form));
+    wifi_save();
+    return full;
 }
 
 // Every name resolves to the portal
@@ -401,7 +487,7 @@ static void button_box(int x, int y, int w, const char *label, int focused) {
     lcd_text(x + 6, y + 2, label, (w - 8) / 6, 0, 1, ST_BOLD);
 }
 
-// Why Tablet Setup ended; shown on the login screen
+// Why Wi-Fi Setup ended; shown on the login screen
 static char setup_note[100];
 
 static int setup_ok(const char *fn, esp_err_t err) {
@@ -421,21 +507,21 @@ static void on_wifi_start(void *arg, esp_event_base_t base, int32_t id, void *da
 static void draw_setup_screen(void) {
     lcd_clip(0, LCD_H);
     lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
-    button_box(8, 1, 56, "[Cancel]", 0);       // clear of the [Tablet Setup] button
+    button_box(8, 1, 56, "[Cancel]", 0);       // clear of the setup button on the login screen
     button_box(220, 1, 98, "[Exit to Menu]", 0);
-    lcd_text(8, 22, "Tablet Setup", 51, 0xFFFF, 2, ST_BOLD);
+    lcd_text(8, 22, "Wi-Fi Setup", 51, 0xFFFF, 2, ST_BOLD);
     lcd_text(8, 56, "AP: " AP_NAME, 51, 0xFFFF, 2, 0);
     lcd_text(8, 86, "Key: " AP_PASS, 51, RGB565(255, 180, 0), 2, ST_BOLD);
     lcd_text(8, 116, "http://" AP_IP, 51, 0xFFFF, 2, 0);
     lcd_text(8, 150, "Join the AP with the key, then open the URL.", 51, GREY, 1, 0);
     lcd_text(8, 168, "Wrong password? Forget the network, rejoin.", 51, GREY, 1, 0);
-    lcd_text(8, 200, "Esc/Right-click cancels. Closes after 5 min.", 51, GREY, 1, 0);
+    lcd_text(8, 200, "Esc cancels. Closes after 5 min.", 51, GREY, 1, 0);
     lcd_text(8, 224, "F12 or BOOT button: menu", 51, GREY, 1, 0);
     draw_tick(292, 22);
 }
 
 // Returns 1 with creds filled, 0 on cancel, timeout or error. Leaves Wi-Fi in STA mode.
-static int tablet_setup(char (*nets)[33], int count) {
+static int wifi_setup(char (*nets)[33], int count) {
     static esp_netif_t *ap;
     httpd_handle_t srv = NULL;
     int sock = -1, result = 0;
@@ -464,7 +550,7 @@ static int tablet_setup(char (*nets)[33], int count) {
     if (!ap) ap = esp_netif_create_default_wifi_ap();
     if (!ap) {
         snprintf(setup_note, sizeof(setup_note), "esp_netif_create_default_wifi_ap returned NULL");
-        message("Tablet Setup failed", setup_note);
+        message("Wi-Fi Setup failed", setup_note);
         vTaskDelay(pdMS_TO_TICKS(3000));
         goto out;
     }
@@ -498,7 +584,7 @@ static int tablet_setup(char (*nets)[33], int count) {
     addr.sin_port = htons(53);
     if (sock < 0 || bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         snprintf(setup_note, sizeof(setup_note), "DNS %s failed: errno %d", sock < 0 ? "socket" : "bind", errno);
-        message("Tablet Setup failed", setup_note);
+        message("Wi-Fi Setup failed", setup_note);
         vTaskDelay(pdMS_TO_TICKS(3000));
         goto out;
     }
@@ -524,7 +610,6 @@ static int tablet_setup(char (*nets)[33], int count) {
             }
             if (esp_timer_get_time() - entered < 600000) { armed_buttons = 0; continue; }    // too early
             if (clicked & 4) repaint();
-            if (clicked & 2) cancel = 1;
             if (clicked & 1) {
                 if (hit(8, 1, 56, 16)) cancel = 1;
                 else if (hit(220, 1, 98, 16)) exit_to_menu();
@@ -551,7 +636,7 @@ static int tablet_setup(char (*nets)[33], int count) {
         dns_poll(sock);
         vTaskDelay(LOOP_TICKS);
     }
-    snprintf(setup_note, sizeof(setup_note), "Tablet Setup %s", cancel ? "cancelled" : "timed out");
+    snprintf(setup_note, sizeof(setup_note), "Wi-Fi Setup %s", cancel ? "cancelled" : "timed out");
     if (portal_done) {
         vTaskDelay(pdMS_TO_TICKS(1500));                // let the reply reach the tablet
         result = 1;
@@ -617,23 +702,51 @@ static int idle_countdown(void) {
     return left;
 }
 
-static void wifi_login(void) {
+// Tries saved networks: those in the scan first (strongest first), then the rest, so hidden ones work too
+static int auto_connect(char (*nets)[33], int n) {
+    int order[WIFI_MAX], count = 0, used = 0;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < wifi_count(); j++)
+            if (!(used & (1 << j)) && !strcmp(nets[i], wifi_get(j)->ssid)) { order[count++] = j; used |= 1 << j; }
+    for (int j = 0; j < wifi_count(); j++)
+        if (!(used & (1 << j))) order[count++] = j;
+    for (int i = 0; i < count; i++) {
+        ps2_event_t e;
+        while (ps2_poll(&e)) {                          // Esc stops the attempts
+            if (e.type == PS2_EV_MOUSE) mouse_event(&e);
+            else if (e.hid == 0x45) exit_to_menu();
+            else if (e.hid == 0x29) return 0;
+        }
+        boot_button_poll();
+        message("Connecting... (Esc stops)", ssid_label(wifi_get(order[i])->ssid));
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(300));                 // let the old attempt's events pass
+        int joined = net_connect(wifi_get(order[i])->ssid, wifi_get(order[i])->pass);
+        esp_wifi_set_max_tx_power(WIFI_TX_POWER);
+        lcd_recover();
+        if (joined) return 1;
+    }
+    return 0;
+}
+
+// from_browser: no automatic connect, and Esc goes back
+static void wifi_login(int from_browser) {
     static char nets[MAX_NETS][33], ssid[33], pass[64];     // kept across failed attempts
     static size_t ssid_c, pass_c;
     const char *note = "";
-    int n = 0, sel = 0, top = 0, f = F_SSID, rescan = 1, auto_try = 0;
+    int n = 0, sel = 0, top = 0, f = F_SSID, rescan = 1;
     int scanning = 0, redraw = 1, countdown = -1, portal_used = 0;
     int64_t scan_end = 0;
 
-    if (storage_read_wifi(ssid, pass)) auto_try = 1;
+    wifi_load();
+    int auto_pending = !from_browser && wifi_count() > 0;
+    vk_open = 0;
     ssid_c = strlen(ssid);
     pass_c = strlen(pass);
     reset_buttons();
 
     for (;;) {
         int connect = 0, tablet = 0, pick = 0;
-        if (auto_try) { auto_try = 0; rescan = 0; connect = 1; }
-
         if (rescan && scanning) rescan = 0;             // one is already running
         if (rescan) {
             rescan = n = sel = top = 0;
@@ -651,6 +764,11 @@ static void wifi_login(void) {
             sel = top = 0;
             if (n && f == F_SSID && !ssid[0]) f = F_LIST;
             redraw = 1;
+            if (auto_pending) {
+                auto_pending = 0;
+                if (auto_connect(nets, n)) break;
+                note = "No saved network answered";
+            }
         }
 
         boot_button_poll();
@@ -662,10 +780,15 @@ static void wifi_login(void) {
         ps2_event_t e;
         int clicked = 0, moved = 0;
         int got = !connect && next_action(&e, &clicked, &moved);
+        if (got && e.type == PS2_EV_MOUSE && (clicked & 1)) {
+            ps2_event_t key;
+            int used = vk_click(&key);
+            if (used == 1) e = key;                     // handled below like a real key
+            else if (used == 2) { redraw = 1; got = 0; }
+        }
         if (got) {
             if (e.type == PS2_EV_MOUSE) {
                 if (clicked & 4) repaint();
-                if (clicked & 2) { rescan = 1; note = ""; redraw = 1; }
                 if (clicked & 1) {
                     redraw = 1;
                     if (hit(92, 1, 124, 16)) tablet = 1;
@@ -674,14 +797,19 @@ static void wifi_login(void) {
                         int row = (my - 20) / 14;
                         if (row == (press_y - 20) / 14 && top + row < n) { sel = top + row; pick = 1; }
                     }
-                    else if (hit(0, 136, LCD_W, 15)) f = F_SSID;
-                    else if (hit(0, 154, LCD_W, 15)) f = F_PASS;
+                    else if (hit(0, 136, LCD_W, 15)) { f = F_SSID; vk_open = 1; }
+                    else if (hit(0, 154, LCD_W, 15)) { f = F_PASS; vk_open = 1; }
                     else if (hit(8, 176, 150, 16)) connect = 1;
                     else if (hit(166, 176, 100, 16)) { rescan = 1; note = ""; }
                 }
             } else {
                 redraw = 1;
                 if (e.hid == 0x45) exit_to_menu();                        // F12
+                else if (e.hid == 0x29 && vk_open) vk_open = 0;
+                else if (e.hid == 0x29 && from_browser) { auto_connect(nets, n); break; }   // Esc: rejoin and go back
+                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_PASS) paste_into(pass, sizeof(pass), &pass_c);
+                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_SSID) paste_into(ssid, sizeof(ssid), &ssid_c);
+                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x06) { if (f == F_SSID) snprintf(clip, sizeof(clip), "%s", ssid); }
                 else if (e.hid == 0x3B) tablet = 1;                       // F2
                 else if (e.hid == 0x3E) { rescan = 1; note = ""; }        // F5
                 else if (e.hid == 0x3A) reveal = !reveal;                 // F1
@@ -722,13 +850,12 @@ static void wifi_login(void) {
         }
         if (tablet) {
             portal_used = 1;                            // no idle exit during or after setup
-            if (tablet_setup(nets, n)) {
-                connect = 1;
-                snprintf(ssid, sizeof(ssid), "%s", creds.ssid[0]);
-                snprintf(pass, sizeof(pass), "%s", creds.pass[0]);
-                ssid_c = strlen(ssid);
-                pass_c = strlen(pass);
-                note = "";
+            vk_open = 0;
+            if (wifi_setup(nets, n)) {
+                note = apply_form() ? "List full (6): some were not saved" : "";
+                lcd_recover();
+                if (auto_connect(nets, n)) break;
+                if (!note[0]) note = "No saved network answered";
             } else note = setup_note;
             redraw = 1;
         }
@@ -740,15 +867,6 @@ static void wifi_login(void) {
                 message("Connecting...", ssid_label(ssid));
                 int joined = net_connect(ssid, pass);
                 esp_wifi_set_max_tx_power(WIFI_TX_POWER);
-                // Backup applies while the fields still hold network 1 from Tablet Setup
-                if (!joined && creds.ssid[1][0] && !strcmp(ssid, creds.ssid[0]) && !strcmp(pass, creds.pass[0])) {
-                    lcd_recover();
-                    message("Trying backup network...", ssid_label(creds.ssid[1]));
-                    esp_wifi_disconnect();
-                    vTaskDelay(pdMS_TO_TICKS(500));         // let the old attempt's events pass
-                    joined = net_connect(creds.ssid[1], creds.pass[1]);
-                    esp_wifi_set_max_tx_power(WIFI_TX_POWER);
-                }
                 lcd_recover();
                 if (joined) break;
                 note = "Connection failed. Check and try again";
@@ -764,7 +882,7 @@ static void wifi_login(void) {
         lcd_clip(0, LCD_H);
         lcd_fill(0, 0, LCD_W, LCD_H, RGB565(20, 30, 50));
         lcd_text(4, 4, "Wi-Fi login", 11, 0xFFFF, 1, ST_BOLD);
-        button_box(92, 1, 124, "[Tablet Setup (F2)]", f == F_TABLET);
+        button_box(92, 1, 124, "[Wi-Fi Setup (F2)]", f == F_TABLET);
         button_box(220, 1, 98, "[Exit to Menu]", f == F_EXIT);
         if (scanning) lcd_text(8, 24, "Scanning Wi-Fi...", 51, GREY, 1, 0);
         else if (!n) lcd_text(8, 24, "No networks found (F5 rescans)", 51, GREY, 1, 0);
@@ -790,19 +908,21 @@ static void wifi_login(void) {
         }
         lcd_text(8, 224, "Tab focus  F1 show  F12/BOOT menu", 51, GREY, 1, 0);
         draw_tick(292, 22);
+        if (vk_open) vk_draw();
         show();
     }
+    vk_open = 0;
     if (scanning) esp_wifi_scan_stop();
     memset(pass, 0, sizeof(pass));
-    memset(&creds, 0, sizeof(creds));
     reveal = 0;
 }
 
 // ---------- browser: tabs, chrome and pages ----------
 #define TAB_MAX 4
 #define STACK_MAX 24
-#define TAB_H 16
-#define TOOL_H 20
+#define TAB_H 14
+#define TOOL_H 18
+#define SB_X 314                        // scrollbar
 #define D_TABS 1
 #define D_BAR  2
 #define D_VIEW 4
@@ -825,7 +945,12 @@ static int active, dirty, editing_bar, proxy_on, popover, pop_sel, hover = -1;
 static char bar[URL_MAX], status[64];
 static size_t bar_c, field_c;               // caret positions
 static const ctrl_t *field_k;               // control that field_c belongs to
-static struct { int on, nav, index; char url[URL_MAX], frag[40]; } pend;
+static struct { int on, nav, index; char url[URL_MAX], frag[40]; } pend[TAB_MAX];
+static int sb_grab = -1;                    // pointer offset inside the scrollbar thumb while dragging
+static int menu_open, menu_x, menu_y;       // right-click menu
+static char menu_link[URL_MAX];
+
+static void wifi_menu(void);
 
 static const char *const ENGINE_NAME[] = { "DuckDuckGo Lite", "Google Basic", "Wikipedia", "FrogFind" };
 static const char *const ENGINE_URL[] = {
@@ -896,16 +1021,25 @@ static int same_link(int i, int j) {
     return j >= 0 && j < TAB.page.nitems && (i == j || (it[i].link >= 0 && it[i].link == it[j].link));
 }
 
+// Scrollbar thumb position; 0 if the page fits
+static int thumb(int *y, int *h) {
+    if (!view_max()) return 0;
+    *h = VIEW_H * VIEW_H / TAB.page.height;
+    if (*h < 14) *h = 14;
+    *y = BAR_H + (int)((int64_t)TAB.scroll * (VIEW_H - *h) / view_max());
+    return 1;
+}
+
 static void draw_view(void) {
     const page_t *p = &TAB.page;
     const theme_t *t = theme();
     clamp_scroll();
-    lcd_clip(BAR_H, LCD_H);
+    lcd_clip(BAR_H, BAR_H + VIEW_H);
     lcd_fill(0, BAR_H, LCD_W, VIEW_H, page_bg(p->bg));
     for (int i = 0; i < p->nitems; i++) {
         const item_t *it = &p->items[i];
         int y = it->y - TAB.scroll + BAR_H;
-        if (y + it->h <= BAR_H || y >= LCD_H) continue;
+        if (y + it->h <= BAR_H || y >= BAR_H + VIEW_H) continue;
         int lit = same_link(i, TAB.focus) || same_link(i, hover);
         if (it->kind == IT_RECT) lcd_fill(it->x, y, it->w, it->h, settings.dark ? t->edge : it->fg);
         else if (it->kind == IT_IMG) {
@@ -917,10 +1051,12 @@ static void draw_view(void) {
             uint16_t fg = text_fg(it->fg);
             if (it->link >= 0) fg = lit ? t->focus : t->link;
             if (lit && it->link >= 0) lcd_fill(it->x, y, it->w, it->h, t->card);
-            lcd_text(it->x, y, it->text, it->len, fg, it->scale, it->style);
+            lcd_text(it->x, y - 2 * it->scale, it->text, it->len, fg, it->scale, it->style);   // tight lines
         }
     }
-    if (view_max()) lcd_fill(LCD_W - 2, BAR_H + TAB.scroll * (VIEW_H - 20) / view_max(), 2, 20, t->edge);
+    int ty, th;
+    lcd_fill(SB_X, BAR_H, LCD_W - SB_X, VIEW_H, t->card);
+    if (thumb(&ty, &th)) lcd_fill(SB_X + 1, ty, LCD_W - SB_X - 2, th, sb_grab >= 0 ? t->focus : t->edge);
 }
 
 // ---------- chrome ----------
@@ -933,50 +1069,67 @@ static void draw_tabs(void) {
         if (!tabs[i].used) continue;
         lcd_fill(x + 1, 1, 72, TAB_H - 1, i == active ? page_bg(0xFFFF) : t->edge);
         char num[2] = { (char)('1' + i), 0 };
-        lcd_text(x + 4, 2, num, 1, i == active ? t->focus : t->text, 1, ST_BOLD);
-        const char *title = tabs[i].page.title[0] ? tabs[i].page.title : "New tab";
-        lcd_text(x + 13, 2, title, 8, t->text, 1, 0);
-        lcd_text(x + 64, 2, "x", 1, t->text, 1, 0);
+        lcd_text(x + 4, 1, num, 1, i == active || pend[i].on ? t->focus : t->text, 1, ST_BOLD);
+        const char *title = pend[i].on ? "Loading" : tabs[i].page.title[0] ? tabs[i].page.title : "New tab";
+        lcd_text(x + 13, 1, title, 8, t->text, 1, 0);
+        lcd_text(x + 64, 1, "x", 1, t->text, 1, 0);
     }
-    lcd_text(304, 2, "+", 1, t->text, 1, ST_BOLD);
+    lcd_text(304, 1, "+", 1, t->text, 1, ST_BOLD);
 }
 
-static void tool_box(int x, const char *label, uint16_t fg) {
+// 9x9 one-bit icons, bit 8 = left pixel
+enum { IC_BACK, IC_FWD, IC_RELOAD, IC_STOP, IC_STAR, IC_CLOCK, IC_GEAR, IC_KBD };
+static const uint16_t ICONS[][9] = {
+    { 0x010, 0x030, 0x070, 0x0FF, 0x1FF, 0x0FF, 0x070, 0x030, 0x010 },
+    { 0x010, 0x018, 0x01C, 0x1FE, 0x1FF, 0x1FE, 0x01C, 0x018, 0x010 },
+    { 0x07D, 0x083, 0x107, 0x100, 0x100, 0x100, 0x101, 0x082, 0x07C },
+    { 0x183, 0x0C6, 0x06C, 0x038, 0x010, 0x038, 0x06C, 0x0C6, 0x183 },
+    { 0x010, 0x038, 0x038, 0x1FF, 0x0FE, 0x07C, 0x0EE, 0x0C6, 0x082 },
+    { 0x07C, 0x082, 0x111, 0x111, 0x11D, 0x101, 0x101, 0x082, 0x07C },
+    { 0x010, 0x0BA, 0x07C, 0x0EE, 0x1C7, 0x0EE, 0x07C, 0x0BA, 0x010 },
+    { 0x000, 0x1FF, 0x101, 0x155, 0x101, 0x155, 0x101, 0x17D, 0x1FF },
+};
+
+static void tool_box(int x, int icon, uint16_t fg) {
     lcd_fill(x, TAB_H + 1, 20, TOOL_H - 2, theme()->edge);
-    lcd_text(x + 7, TAB_H + 4, label, 1, fg, 1, ST_BOLD);
+    for (int y = 0; y < 9; y++)
+        for (int b = 0; b < 9; b++)
+            if (ICONS[icon][y] & (0x100 >> b)) lcd_fill(x + 5 + b, TAB_H + 4 + y, 1, 1, fg);
 }
 
 static void draw_bar(void) {
     const theme_t *t = theme();
+    int loading = pend[active].on;
     lcd_clip(TAB_H, BAR_H);
     lcd_fill(0, TAB_H, LCD_W, TOOL_H, t->card);
-    tool_box(1, "<", TAB.pos > 0 ? t->text : t->card);
-    tool_box(23, ">", TAB.pos + 1 < TAB.n ? t->text : t->card);
-    tool_box(45, pend.on ? "X" : "R", pend.on ? t->focus : t->text);
-    lcd_fill(67, TAB_H + 1, 185, TOOL_H - 2, page_bg(0xFFFF));
-    lcd_frame(67, TAB_H + 1, 185, TOOL_H - 2, editing_bar ? t->focus : t->edge);
+    tool_box(1, IC_BACK, TAB.pos > 0 ? t->text : t->card);
+    tool_box(22, IC_FWD, TAB.pos + 1 < TAB.n ? t->text : t->card);
+    tool_box(43, loading ? IC_STOP : IC_RELOAD, loading ? t->focus : t->text);
+    lcd_fill(65, TAB_H + 1, 167, TOOL_H - 2, page_bg(0xFFFF));
+    lcd_frame(65, TAB_H + 1, 167, TOOL_H - 2, editing_bar ? t->focus : t->edge);
     char load[64];
-    const char *url = TAB.url[0] && strncmp(TAB.url, "about:", 6) ? TAB.url : "Search or type a URL";
+    const char *url = TAB.url[0] && strncmp(TAB.url, "about:", 6) ? TAB.url : "Search or URL";
     const char *s = editing_bar ? bar : status[0] ? status : url;
-    if (!editing_bar && pend.on) {
-        const char *h = strstr(pend.url, "://");
-        snprintf(load, sizeof(load), "Loading %.50s", h ? h + 3 : pend.url);
+    if (!editing_bar && loading) {
+        const char *h = strstr(pend[active].url, "://");
+        snprintf(load, sizeof(load), "Loading %.50s", h ? h + 3 : pend[active].url);
         s = load;
     }
-    int room = 29;
+    int room = 27;
     int from = editing_bar && (int)bar_c > room - 1 ? (int)bar_c - room + 1 : 0;
-    lcd_text(70, TAB_H + 4, s + from, room, editing_bar || !pend.on ? t->text : t->focus, 1, 0);
-    if (editing_bar) lcd_fill(70 + ((int)bar_c - from) * 6, TAB_H + 5, 1, 10, t->focus);
-    tool_box(254, "*", bookmark_has(TAB.url) ? t->focus : t->text);
-    tool_box(276, "H", t->text);
-    tool_box(298, "S", popover ? t->focus : t->text);
-    if (proxy_on) lcd_fill(248, TAB_H + 3, 2, 2, t->focus);
+    lcd_text(68, TAB_H + 3, s + from, room, editing_bar || !loading ? t->text : t->focus, 1, 0);
+    if (editing_bar) lcd_fill(68 + ((int)bar_c - from) * 6, TAB_H + 4, 1, 10, t->focus);
+    tool_box(234, IC_KBD, vk_open ? t->focus : t->text);
+    tool_box(256, IC_STAR, bookmark_has(TAB.url) ? t->focus : t->text);
+    tool_box(278, IC_CLOCK, t->text);
+    tool_box(299, IC_GEAR, popover ? t->focus : t->text);
+    if (proxy_on) lcd_fill(230, TAB_H + 2, 2, 2, t->focus);
 }
 
 // Settings popover: rows of 20 px
 #define POP_X 116
 #define POP_W 202
-#define POP_ROWS 5
+#define POP_ROWS 6
 #define POP_H (POP_ROWS * 20 + 24)
 
 static void draw_popover(void) {
@@ -989,7 +1142,8 @@ static void draw_popover(void) {
     snprintf(rows[1], 34, "Theme: %s", settings.dark ? "Dark" : "Light");
     snprintf(rows[2], 34, "Search: %s", ENGINE_NAME[settings.engine]);
     snprintf(rows[3], 34, "Screen off (F9)");
-    snprintf(rows[4], 34, "Exit to Boot Menu (F12)");
+    snprintf(rows[4], 34, "Wi-Fi Setup (F2)");
+    snprintf(rows[5], 34, "Exit to Boot Menu (F12)");
     for (int i = 0; i < POP_ROWS; i++) {
         int y = BAR_H + 2 + i * 20;
         if (i == pop_sel) lcd_fill(POP_X + 2, y, POP_W - 4, 18, t->edge);
@@ -1000,6 +1154,18 @@ static void draw_popover(void) {
     draw_tick(POP_X + POP_W - 30, BAR_H + POP_H - 16);
 }
 
+static const char *const MENU[] = { "Open", "Copy URL", "Reload", "Back" };
+#define MENU_W 68
+#define MENU_H (4 * 14 + 2)
+
+static void draw_menu(void) {
+    const theme_t *t = theme();
+    lcd_clip(BAR_H, LCD_H);
+    lcd_fill(menu_x, menu_y, MENU_W, MENU_H, t->card);
+    lcd_frame(menu_x, menu_y, MENU_W, MENU_H, t->edge);
+    for (int i = 0; i < 4; i++) lcd_text(menu_x + 6, menu_y + 2 + i * 14, MENU[i], 10, t->text, 1, 0);
+}
+
 static void redraw(void) {
     int d = dirty;
     dirty = 0;
@@ -1008,7 +1174,9 @@ static void redraw(void) {
     if (d & D_VIEW) {
         draw_view();
         if (popover) draw_popover();
-        lcd_flush_rect(0, BAR_H, LCD_W, VIEW_H);
+        if (menu_open) draw_menu();
+        if (vk_open) { lcd_clip(VK_Y, LCD_H); vk_draw(); }
+        lcd_flush_rect(0, BAR_H, LCD_W, LCD_H - BAR_H);
     }
     lcd_clip(0, LCD_H);
 }
@@ -1016,7 +1184,7 @@ static void redraw(void) {
 // Redraws only the items whose highlight changes as the pointer moves over links
 static void update_hover(void) {
     int h = -1;
-    if (my >= BAR_H && !popover) {
+    if (my >= BAR_H && my < BAR_H + VIEW_H && !popover && !menu_open) {
         for (int i = TAB.page.nitems - 1; i >= 0; i--) {
             const item_t *it = &TAB.page.items[i];
             int y = it->y - TAB.scroll + BAR_H;
@@ -1027,6 +1195,7 @@ static void update_hover(void) {
     int old = hover;
     hover = h;
     if (dirty & D_VIEW) return;
+    if (popover || menu_open) { dirty |= D_VIEW; return; }
     draw_view();
     for (int i = 0; i < TAB.page.nitems; i++) {
         if (!same_link(i, old) && !same_link(i, h)) continue;
@@ -1076,7 +1245,8 @@ static int build_internal(page_t *p, const char *url) {
                 "<input type='submit' value='Search'></form><p><b>Bookmarks</b></p><ul>");
         for (int i = 0; i < bookmark_count(); i++) add_links(&t, bookmark_get(i));
         add(&t, "</ul><hr><p>Ctrl+T/W/Tab tabs, Ctrl+L address, F5 reload, Esc stop, Alt+Left/Right<br>"
-                "Ctrl+D bookmark, Ctrl+H history, Ctrl+Up/Down brightness, F9 screen off, F12 menu</p>");
+                "Ctrl+D bookmark, Ctrl+H history, Ctrl+C/V copy and paste, F2 Wi-Fi, Ctrl+Up/Down brightness, "
+                "F9 screen off, F12 menu</p>");
     }
     int ok = page_make(p, t.p, t.n, "https://about.invalid/", 0, NULL);
     free(t.p);
@@ -1089,16 +1259,16 @@ static void jump_anchor(const char *frag) {
     if (y >= 0) { TAB.scroll = y; dirty |= D_VIEW; }
 }
 
-static void stop(void) {
-    if (!pend.on) return;
-    loader_cancel();
-    pend.on = 0;
-    dirty |= D_BAR;
+static void stop(int i) {
+    if (!pend[i].on) return;
+    loader_cancel(i);
+    pend[i].on = 0;
+    dirty |= D_TABS | D_BAR;
 }
 
 // Installs a finished page in the current tab; the tab takes ownership of it
-static void commit(page_t *page, const char *url, int nav, int index) {
-    tab_t *t = &TAB;
+static void commit(int ti, page_t *page, const char *url, int nav, int index) {
+    tab_t *t = &tabs[ti];
     page_free(&t->page);
     t->page = *page;
     snprintf(t->url, sizeof(t->url), "%s", url);
@@ -1113,53 +1283,61 @@ static void commit(page_t *page, const char *url, int nav, int index) {
     snprintf(t->stack[t->pos], URL_MAX, "%s", url);
     t->scroll = 0;
     t->focus = -1;
+    if (nav != NAV_RELOAD && strncmp(url, "about:", 6)) history_add(url, t->page.title);
+    if (ti != active) { dirty |= D_TABS; return; }      // a background tab finished
     hover = -1;
     field_k = NULL;
     reveal = 0;
-    editing_bar = 0;
-    if (nav != NAV_RELOAD && strncmp(url, "about:", 6)) history_add(url, t->page.title);
+    menu_open = 0;
+    sb_grab = -1;
     dirty = D_ALL;
 }
 
 static void navigate(const char *url, const char *post, int nav, int index) {
     static char u[URL_MAX];                             // url may point into the page being replaced
     snprintf(u, sizeof(u), "%s", url);
-    stop();
+    stop(active);
     status[0] = 0;
     editing_bar = 0;
-    dirty |= D_BAR;
+    vk_open = 0;
+    dirty |= D_BAR | D_VIEW;
     char frag[40] = "";
     char *hash = strchr(u, '#');
     if (hash) { snprintf(frag, sizeof(frag), "%s", hash + 1); *hash = 0; }
     if (!u[0] || !strncmp(u, "about:", 6)) {
         page_t page;
         if (!u[0]) strcpy(u, "about:home");
-        if (build_internal(&page, u)) commit(&page, u, nav, index);
+        if (build_internal(&page, u)) commit(active, &page, u, nav, index);
         return;
     }
     url_unwrap(u, sizeof(u));
     static char norm[URL_MAX];                          // "https://host" -> "https://host/"
     if (url_resolve(u, u, norm, sizeof(norm))) snprintf(u, sizeof(u), "%s", norm);
-    pend.on = 1;
-    pend.nav = nav;
-    pend.index = index;
-    snprintf(pend.url, sizeof(pend.url), "%s", u);
-    snprintf(pend.frag, sizeof(pend.frag), "%s", frag);
-    loader_request(u, post, proxy_on && !post);
-    if (!loader_busy()) { pend.on = 0; snprintf(status, sizeof(status), "Error: loader unavailable"); }
+    pend[active].on = 1;
+    pend[active].nav = nav;
+    pend[active].index = index;
+    snprintf(pend[active].url, sizeof(pend[active].url), "%s", u);
+    snprintf(pend[active].frag, sizeof(pend[active].frag), "%s", frag);
+    loader_request(active, u, post, proxy_on && !post);
+    if (!loader_busy(active)) { pend[active].on = 0; snprintf(status, sizeof(status), "Error: loader unavailable"); }
+    dirty |= D_TABS;
 }
 
 static void finish_load(load_result_t *r) {
-    if (!pend.on) { if (r->ok) page_free(&r->page); return; }
-    pend.on = 0;
+    int i = r->tab;
+    if (!pend[i].on) { if (r->ok) page_free(&r->page); return; }
+    pend[i].on = 0;
+    dirty |= D_TABS | D_BAR;
+    lcd_wake();                                         // re-send panel registers after the Wi-Fi burst
+    dirty |= D_VIEW;
     if (!r->ok) {
-        snprintf(status, sizeof(status), "Error: %.50s", r->error);
-        dirty |= D_BAR;
+        if (i == active) snprintf(status, sizeof(status), "Error: %.50s", r->error);
         return;
     }
-    commit(&r->page, r->url, pend.nav, pend.index);
+    commit(i, &r->page, r->url, pend[i].nav, pend[i].index);
+    if (i != active) return;
     if (r->status >= 400) snprintf(status, sizeof(status), "HTTP %d", r->status);
-    jump_anchor(pend.frag);
+    jump_anchor(pend[i].frag);
 }
 
 static void go_back(int dir) {
@@ -1191,8 +1369,9 @@ static void go_typed(void) {
 // ---------- tabs ----------
 static void switch_tab(int i) {
     if (i < 0 || i >= TAB_MAX || !tabs[i].used || i == active) return;
-    stop();
-    active = i;
+    active = i;          // loads carry on in their own tabs
+    menu_open = 0;
+    vk_open = 0;
     status[0] = 0;
     editing_bar = 0;
     hover = -1;
@@ -1207,10 +1386,11 @@ static void new_tab(void) {
     if (i == TAB_MAX) { snprintf(status, sizeof(status), "All 4 tabs are open"); dirty |= D_BAR; return; }
     if (!tabs[i].stack) tabs[i].stack = heap_caps_malloc(STACK_MAX * URL_MAX, MALLOC_CAP_SPIRAM);
     if (!tabs[i].stack) return;
-    stop();
+    vk_open = 0;
     tabs[i].used = 1;
     tabs[i].n = tabs[i].pos = 0;
     tabs[i].url[0] = 0;
+    tabs[i].scroll = 0;
     active = i;
     navigate("about:home", NULL, NAV_PUSH, 0);
     dirty = D_ALL;
@@ -1218,7 +1398,7 @@ static void new_tab(void) {
 
 static void close_tab(int i) {
     if (i < 0 || i >= TAB_MAX || !tabs[i].used) return;
-    if (i == active) stop();
+    stop(i);
     page_free(&tabs[i].page);
     tabs[i].used = 0;
     int next = -1;
@@ -1339,14 +1519,15 @@ static void set_brightness(int delta) {
     if (popover) dirty |= D_VIEW;
 }
 
-static void show_popover(int on) { popover = on; pop_sel = 0; hover = -1; dirty |= D_BAR | D_VIEW; }
+static void show_popover(int on) { menu_open = 0; popover = on; pop_sel = 0; hover = -1; dirty |= D_BAR | D_VIEW; }
 
 static void pop_action(int row, int dir) {
     if (row == 0) { set_brightness(dir * 10); return; }
     if (row == 1) { settings.dark = !settings.dark; dirty = D_ALL; }
     else if (row == 2) { settings.engine = (settings.engine + (dir < 0 ? 3 : 1)) % 4; dirty |= D_VIEW; }
     else if (row == 3) { show_popover(0); lcd_blank(1); return; }
-    else if (row == 4) exit_to_menu();
+    else if (row == 4) { show_popover(0); wifi_menu(); return; }
+    else if (row == 5) exit_to_menu();
     storage_save_settings();
 }
 
@@ -1359,6 +1540,32 @@ static void toggle_bookmark(void) {
 // ---------- input ----------
 static void focus_bar(void) { show_popover(0); editing_bar = 1; bar[0] = 0; bar_c = 0; dirty |= D_BAR; }
 
+// The focused text control, or NULL
+static ctrl_t *text_field(void) {
+    page_t *p = &TAB.page;
+    int f = TAB.focus;
+    if (f < 0 || f >= p->nitems || p->items[f].ctrl < 0) return NULL;
+    ctrl_t *k = &p->ctrls[p->items[f].ctrl];
+    return k->type == C_TEXT || k->type == C_PASSWORD || k->type == C_TEXTAREA ? k : NULL;
+}
+
+static void copy(void) {
+    const ctrl_t *k = text_field();
+    const char *s = TAB.url;
+    if (editing_bar && bar[0]) s = bar;
+    else if (k) s = k->type == C_PASSWORD ? NULL : k->value;
+    else if (TAB.focus >= 0 && TAB.focus < TAB.page.nitems && TAB.page.items[TAB.focus].link >= 0)
+        s = TAB.page.links[TAB.page.items[TAB.focus].link];
+    if (s) snprintf(clip, sizeof(clip), "%s", s);
+}
+
+static void paste(void) {
+    ctrl_t *k = text_field();
+    if (editing_bar) paste_into(bar, sizeof(bar), &bar_c);
+    else if (k) { sync_caret(k); paste_into(k->value, VALUE_MAX, &field_c); }
+    dirty |= D_BAR | D_VIEW;
+}
+
 static void on_key(const ps2_event_t *e) {
     int ctrl = e->mods & PS2_MOD_CTRL, back_tab = (e->mods & PS2_MOD_SHIFT) != 0;
     if (status[0]) { status[0] = 0; dirty |= D_BAR; }
@@ -1368,6 +1575,8 @@ static void on_key(const ps2_event_t *e) {
     if (ctrl && e->hid == 0x17) { show_popover(0); new_tab(); return; }   // Ctrl+T
     if (ctrl && e->hid == 0x1A) { show_popover(0); close_tab(active); return; }   // Ctrl+W
     if (ctrl && e->hid == 0x2B) { show_popover(0); cycle_tab(back_tab ? -1 : 1); return; }
+    if (menu_open) { menu_open = 0; dirty |= D_VIEW; if (e->hid == 0x29) return; }
+    if (e->hid == 0x3B) { show_popover(0); wifi_menu(); return; }          // F2
     if (popover) {
         if (e->hid == 0x29) show_popover(0);
         else if (e->hid == 0x52 && pop_sel > 0) pop_sel--;
@@ -1383,7 +1592,10 @@ static void on_key(const ps2_event_t *e) {
     if (ctrl && e->hid == 0x07) { toggle_bookmark(); return; }            // Ctrl+D
     if (ctrl && e->hid == 0x0B) { navigate("about:history", NULL, NAV_PUSH, 0); return; }
     if ((e->mods & PS2_MOD_ALT) && (e->hid == 0x50 || e->hid == 0x4F)) { go_back(e->hid == 0x50 ? -1 : 1); return; }
-    if (e->hid == 0x29 && pend.on) { stop(); return; }
+    if (ctrl && e->hid == 0x06) { copy(); return; }                        // Ctrl+C
+    if (ctrl && e->hid == 0x19) { paste(); return; }                       // Ctrl+V
+    if (e->hid == 0x29 && vk_open) { vk_open = 0; dirty |= D_BAR | D_VIEW; return; }
+    if (e->hid == 0x29 && pend[active].on) { stop(active); return; }
     if (editing_bar) {
         dirty |= D_BAR;
         if (e->hid == 0x28 || e->hid == 0x58) go_typed();
@@ -1407,7 +1619,7 @@ static void on_key(const ps2_event_t *e) {
     }
     switch (e->hid) {
         case 0x3A: navigate("about:home", NULL, NAV_PUSH, 0); break;      // F1
-        case 0x3B: if (CONFIG_BROWSER_PROXY_PREFIX[0]) { proxy_on = !proxy_on; dirty |= D_BAR; } break;
+        case 0x3D: if (CONFIG_BROWSER_PROXY_PREFIX[0]) { proxy_on = !proxy_on; dirty |= D_BAR; } break;   // F4
         case 0x28: case 0x58: activate(TAB.focus); break;
         case 0x2A: go_back(-1); break;
         case 0x29: TAB.focus = -1; dirty |= D_VIEW; break;
@@ -1421,13 +1633,61 @@ static void on_key(const ps2_event_t *e) {
     }
 }
 
+static void set_keyboard(int on) {
+    vk_open = on;
+    vk_shift = 0;
+    clamp_scroll();
+    const ctrl_t *k = text_field();
+    if (on && k && !editing_bar) {                      // keep the field above the keyboard
+        const item_t *it = &TAB.page.items[TAB.focus];
+        if (it->y - TAB.scroll + it->h > VIEW_H) TAB.scroll = it->y - VIEW_H / 2;
+    }
+    dirty |= D_BAR | D_VIEW;
+}
+
+// Right button held at least 30 ms
+static void open_menu(void) {
+    if (my < BAR_H || my >= BAR_H + VIEW_H || popover) return;
+    menu_link[0] = 0;
+    for (int i = TAB.page.nitems - 1; i >= 0; i--) {
+        const item_t *it = &TAB.page.items[i];
+        int y = it->y - TAB.scroll + BAR_H;
+        if (it->link >= 0 && mx >= it->x && mx < it->x + it->w && my >= y && my < y + it->h) {
+            snprintf(menu_link, sizeof(menu_link), "%s", TAB.page.links[it->link]);
+            break;
+        }
+    }
+    menu_x = mx > LCD_W - MENU_W ? LCD_W - MENU_W : mx;
+    menu_y = my > BAR_H + VIEW_H - MENU_H ? BAR_H + VIEW_H - MENU_H : my;
+    menu_open = 1;
+    dirty |= D_VIEW;
+}
+
+static void menu_click(void) {
+    int row = hit(menu_x, menu_y + 1, MENU_W, 4 * 14) ? (my - menu_y - 1) / 14 : -1;
+    menu_open = 0;
+    dirty |= D_VIEW;
+    if (row == 0) { if (menu_link[0]) follow(menu_link); }
+    else if (row == 1) snprintf(clip, sizeof(clip), "%s", menu_link[0] && menu_link[0] != '#' ? menu_link : TAB.url);
+    else if (row == 2) reload();
+    else if (row == 3) go_back(-1);
+}
+
 static void click(void) {
     if (status[0]) { status[0] = 0; dirty |= D_BAR; }
+    if (menu_open) { menu_click(); return; }
+    ps2_event_t key;
+    int used = vk_click(&key);
+    if (used) {
+        if (used == 1) on_key(&key);
+        dirty |= D_BAR | D_VIEW;
+        return;
+    }
     if (popover) {
         if (hit(POP_X, BAR_H + 2, POP_W, POP_ROWS * 20)) {
             pop_sel = (my - BAR_H - 2) / 20;
-            pop_action(pop_sel, pop_sel == 0 && mx < POP_X + 8 + 17 * 6 ? -1 : 1);
             dirty |= D_VIEW;
+            pop_action(pop_sel, pop_sel == 0 && mx < POP_X + 8 + 17 * 6 ? -1 : 1);
             return;
         }
         if (mx >= POP_X && my >= BAR_H && my < BAR_H + POP_H) return;
@@ -1442,25 +1702,54 @@ static void click(void) {
         return;
     }
     if (hit(0, TAB_H, LCD_W, TOOL_H)) {
-        if (hit(0, TAB_H, 22, TOOL_H)) go_back(-1);
-        else if (hit(22, TAB_H, 22, TOOL_H)) go_back(1);
-        else if (hit(44, TAB_H, 22, TOOL_H)) { if (pend.on) stop(); else reload(); }
-        else if (hit(66, TAB_H, 187, TOOL_H)) focus_bar();
-        else if (hit(253, TAB_H, 22, TOOL_H)) toggle_bookmark();
-        else if (hit(275, TAB_H, 22, TOOL_H)) navigate("about:history", NULL, NAV_PUSH, 0);
-        else if (hit(297, TAB_H, 23, TOOL_H)) show_popover(1);
+        if (hit(0, TAB_H, 21, TOOL_H)) go_back(-1);
+        else if (hit(21, TAB_H, 21, TOOL_H)) go_back(1);
+        else if (hit(42, TAB_H, 22, TOOL_H)) { if (pend[active].on) stop(active); else reload(); }
+        else if (hit(64, TAB_H, 169, TOOL_H)) { focus_bar(); set_keyboard(1); }
+        else if (hit(233, TAB_H, 22, TOOL_H)) set_keyboard(!vk_open);
+        else if (hit(255, TAB_H, 22, TOOL_H)) toggle_bookmark();
+        else if (hit(277, TAB_H, 21, TOOL_H)) navigate("about:history", NULL, NAV_PUSH, 0);
+        else if (hit(298, TAB_H, 22, TOOL_H)) show_popover(1);
         return;
     }
+    if (press_x >= SB_X) return;                        // the scrollbar acted when the button went down
     if (editing_bar) { editing_bar = 0; dirty |= D_BAR; }
     for (int i = TAB.page.nitems - 1; i >= 0; i--) {
         const item_t *it = &TAB.page.items[i];
         if ((it->link >= 0 || it->ctrl >= 0) && hit(it->x, it->y - TAB.scroll + BAR_H, it->w, it->h)) {
             activate(i);
+            if (text_field()) set_keyboard(1);
             return;
         }
     }
     TAB.focus = -1;
     dirty |= D_VIEW;
+}
+
+// Scrollbar: drag the thumb, or click the track to page
+static void sb_press(void) {
+    int y, h;
+    if (popover || menu_open || mx < SB_X || my < BAR_H || my >= BAR_H + VIEW_H || !thumb(&y, &h)) return;
+    if (my < y) scroll_by(-(VIEW_H - 20));
+    else if (my >= y + h) scroll_by(VIEW_H - 20);
+    else { sb_grab = my - y; dirty |= D_VIEW; }
+}
+
+static void sb_drag(void) {
+    int y, h;
+    if (!thumb(&y, &h) || VIEW_H <= h) return;
+    int top = my - sb_grab - BAR_H;
+    top = top < 0 ? 0 : top > VIEW_H - h ? VIEW_H - h : top;
+    scroll_by((int)((int64_t)top * view_max() / (VIEW_H - h)) - TAB.scroll);
+}
+
+// F2 and Settings: the Wi-Fi screen, then back to the same tabs
+static void wifi_menu(void) {
+    for (int i = 0; i < TAB_MAX; i++) stop(i);
+    reset_buttons();
+    wifi_login(1);
+    reset_buttons();
+    dirty = D_ALL;
 }
 
 static void middle_click(void) {
@@ -1485,10 +1774,17 @@ static void browser_loop(void) {
                 continue;
             }
             if (e.type == PS2_EV_KEY) { on_key(&e); continue; }
+            int was = buttons;
             int clicked = mouse_event(&e);
-            if (e.wheel && !popover) scroll_by(e.wheel * 36);
+            if (e.wheel && !popover) { menu_open = 0; scroll_by(e.wheel * 30); }
+            if (!(was & 1) && (buttons & 1)) sb_press();
+            if (sb_grab >= 0 && (e.dx || e.dy)) sb_drag();
+            if (sb_grab >= 0 && !(buttons & 1)) { sb_grab = -1; dirty |= D_VIEW; }
             if (clicked & 1) click();
-            if (clicked & 2) { if (popover) show_popover(0); else go_back(-1); }
+            if ((clicked & 2) && esp_timer_get_time() - right_down >= 30000) {   // never an automatic Back
+                if (popover) show_popover(0);
+                else open_menu();
+            }
             if (clicked & 4) middle_click();
             if (e.dx || e.dy) moved = 1;
         }
@@ -1538,7 +1834,7 @@ static void browser_task(void *arg) {
     lcd_recover();
     step(4);
     loader_start();
-    wifi_login();
+    wifi_login(0);
     browser_loop();
 }
 
