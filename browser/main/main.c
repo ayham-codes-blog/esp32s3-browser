@@ -24,6 +24,8 @@
 #include "page.h"
 #include "ps2.h"
 #include "storage.h"
+#include "audio.h"
+#include "youtube.h"
 #include "url.h"
 #include "esp_http_server.h"
 #include "esp_netif.h"
@@ -219,8 +221,11 @@ static int next_action(ps2_event_t *e, int *clicked, int *moved) {
     return 0;
 }
 
-// Middle click: full panel reset and repaint, for RF glitches
+// Ctrl+Alt+R: full panel reset and repaint, for RF glitches (dark for about 0.5 s)
 static void repaint(void) { lcd_recover(); move_pointer(); }
+static int repaint_key(const ps2_event_t *e) {
+    return e->type == PS2_EV_KEY && e->hid == 0x15 && (e->mods & PS2_MOD_CTRL) && (e->mods & PS2_MOD_ALT);
+}
 
 // ---------- PS/2 hot-plug ----------
 static int ps2_has(int kind) { return ps2_ports[0].kind == kind || ps2_ports[1].kind == kind; }
@@ -610,10 +615,10 @@ static int wifi_setup(char (*nets)[33], int count) {
             if (e.type == PS2_EV_KEY) {
                 if (e.hid == 0x45) exit_to_menu();
                 if (e.hid == 0x29) cancel = 1;
+                if (repaint_key(&e)) repaint();
                 continue;
             }
             if (esp_timer_get_time() - entered < 600000) { armed_buttons = 0; continue; }    // too early
-            if (clicked & 4) repaint();
             if (clicked & 1) {
                 if (hit(8, 1, 56, 16)) cancel = 1;
                 else if (hit(220, 1, 98, 16)) exit_to_menu();
@@ -792,7 +797,6 @@ static void wifi_login(int from_browser) {
         }
         if (got) {
             if (e.type == PS2_EV_MOUSE) {
-                if (clicked & 4) repaint();
                 if (clicked & 1) {
                     redraw = 1;
                     if (hit(92, 1, 124, 16)) tablet = 1;
@@ -809,6 +813,7 @@ static void wifi_login(int from_browser) {
             } else {
                 redraw = 1;
                 if (e.hid == 0x45) exit_to_menu();                        // F12
+                else if (repaint_key(&e)) repaint();
                 else if (e.hid == 0x29 && vk_open) vk_open = 0;
                 else if (e.hid == 0x29 && from_browser) { auto_connect(nets, n); break; }   // Esc: rejoin and go back
                 else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_PASS) paste_into(pass, sizeof(pass), &pass_c);
@@ -957,18 +962,23 @@ static int allow_save;                      // set only while a preview page's S
 static char menu_link[URL_MAX];
 
 static void wifi_menu(void);
+static void note(const char *s) { snprintf(status, sizeof(status), "%s", s); dirty |= D_BAR; }
+
 
 static const char *const ENGINE_NAME[ENGINE_COUNT] = { "DuckDuckGo Lite", "Google Basic", "Wikipedia", "FrogFind",
-                                                      "SearXNG Images", "Commons Images", "Mojeek Images" };
+                                                      "Commons Images", "SearXNG Images",
+                                                      "Openverse Images", "Mojeek Images", "YouTube Audio" };
 static const char *const ENGINE_URL[ENGINE_COUNT] = {
     "https://lite.duckduckgo.com/lite/?q=%s",
     "https://www.google.com/search?q=%s&gbv=1&hl=en&ie=UTF-8&oe=UTF-8",
     "https://en.wikipedia.org/w/index.php?search=%s",
     "http://frogfind.com/?q=%s",
-    NULL,                                       // SearXNG: built from settings.searx
     "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=%s"
         "&gsrlimit=12&prop=imageinfo&iiprop=url%%7Cmime%%7Csize&iiurlwidth=330&format=json",
+    NULL,                                       // SearXNG: built from settings.searx
+    "https://api.openverse.org/v1/images/?q=%s&mature=true&page_size=12",
     "https://www.mojeek.com/search?q=%s&fmt=images&safe=0",
+    YT_URL "s?q=%s",
 };
 
 #define TAB (tabs[active])
@@ -1128,7 +1138,7 @@ static void draw_bar(void) {
     lcd_fill(65, TAB_H + 1, 167, TOOL_H - 2, page_bg(0xFFFF));
     lcd_frame(65, TAB_H + 1, 167, TOOL_H - 2, editing_bar ? t->focus : t->edge);
     char load[64];
-    int images = settings.engine >= 4;
+    int images = settings.engine >= 4 && settings.engine < ENGINE_YOUTUBE;
     const char *url = TAB.url[0] && strncmp(TAB.url, "about:", 6) ? TAB.url : images ? "Search images or URL" : "Search or URL";
     const char *s = editing_bar ? bar : status[0] ? status : url;
     if (!editing_bar && loading) {
@@ -1150,11 +1160,11 @@ static void draw_bar(void) {
 }
 
 // Settings popover
-enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
+enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_VOL, P_PLAY, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
 static const char *const ZOOM_NAME[ZOOM_STEPS] = { "0.5x", "1.0x", "1.5x", "2.0x", "2.5x" };
 #define POP_X 116
 #define POP_W 202
-#define ROW_H 15
+#define ROW_H 13
 #define POP_H (POP_ROWS * ROW_H + 20)
 
 static void draw_popover(void) {
@@ -1167,6 +1177,8 @@ static void draw_popover(void) {
     snprintf(rows[P_THEME], 34, "Theme: %s", settings.dark ? "Dark" : "Light");
     snprintf(rows[P_SEARCH], 34, "Search: %s", ENGINE_NAME[settings.engine]);
     snprintf(rows[P_ZOOM], 34, "Text zoom: %s  (Ctrl -/=)", ZOOM_NAME[settings.zoom]);
+    snprintf(rows[P_VOL], 34, "Volume      [-] %3d%% [+]", settings.volume);
+    snprintf(rows[P_PLAY], 34, "[Play/Pause]      [Stop]");
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", ssid_label((char *)ap.ssid), ap.rssi);
     else snprintf(rows[P_WIFI], 34, "Wi-Fi: not connected");
@@ -1213,8 +1225,7 @@ static void redraw(void) {
         if (vk_open) { lcd_clip(VK_Y, LCD_H); vk_draw(); }
         lcd_flush_rect(0, BAR_H, LCD_W, LCD_H - BAR_H);
     }
-    lcd_clip(0, LCD_H);
-    move_pointer();
+    lcd_clip(0, LCD_H);                 // the flushes include the pointer: no separate pointer update
 }
 
 // Redraws only the items whose highlight changes as the pointer moves over links
@@ -1241,7 +1252,6 @@ static void update_hover(void) {
     }
     lcd_flush_rect(0, BAR_H + VIEW_H - 12, SB_X, 12);        // the link strip appears or goes
     lcd_clip(0, LCD_H);
-    move_pointer();
 }
 
 // ---------- internal pages ----------
@@ -1281,12 +1291,24 @@ static void add_saved(const char *name, void *ctx) {
     add(t, "'>[delete]</a></li>");
 }
 
+static void add_download(const char *name, void *ctx) {
+    char enc[400];
+    url_encode(name, enc, sizeof(enc));
+    add(ctx, "<li><a href='" AU_URL "file?n=");
+    add(ctx, enc);
+    add(ctx, "'>");
+    add_escaped(ctx, name);
+    add(ctx, "</a>");
+}
+
 static int build_internal(page_t *p, const char *url) {
     text_t t = { heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM), 0, 96 * 1024 };
     if (!t.p) return 0;
     t.p[0] = 0;
     if (!strcmp(url, "about:history")) {
-        add(&t, "<title>History</title><h2>Offline pages</h2><ul>");
+        add(&t, "<title>History</title><h2>Downloads</h2><p><a href='" AU_URL "cancel'>[Cancel download]</a></p><ul>");
+        storage_list_downloads(add_download, &t);
+        add(&t, "</ul><h2>Offline pages</h2><ul>");
         if (storage_ready()) storage_list_saved(add_saved, &t);
         else add(&t, "<li>No SD card</li>");
         add(&t, "</ul><h2>History</h2><p><a href='" CLEAR_ACTION "'>[Clear history]</a></p><ul>");
@@ -1304,7 +1326,7 @@ static int build_internal(page_t *p, const char *url) {
         for (int i = 0; i < bookmark_count(); i++) add_links(&t, bookmark_get(i));
         add(&t, "</ul><hr><p>Ctrl+T/W/Tab tabs, Ctrl+L address, F5 reload, Esc stop, Alt+Left/Right<br>"
                 "Ctrl+D bookmark, Ctrl+H history, Ctrl+C/V copy and paste, F2 Wi-Fi, Ctrl+Up/Down brightness, "
-                "F9 screen off, F12 menu, Ctrl+-/= text size</p>");
+                "F9 screen off, F12 menu, Ctrl+-/= text size, Ctrl+Alt+R redraws the screen</p>");
     }
     int ok = page_make(p, t.p, t.n, "https://about.invalid/", 0, NULL);
     free(t.p);
@@ -1435,6 +1457,23 @@ static void go_typed(void) {
         return;
     }
     if (!bar[0]) return;
+    int piped = !strncmp(bar, "piped:", 6);
+    if (piped || !strncmp(bar, "invidious:", 10)) {     // empty after the colon = built-in list only
+        snprintf(piped ? settings.piped : settings.invid, sizeof(settings.piped), "%.127s", bar + (piped ? 6 : 10));
+        storage_save_settings();
+        note("Host saved");
+        return;
+    }
+    size_t len = strcspn(bar, "?");
+    const char *tail = len >= 4 ? bar + len - 4 : "";
+    if (strstr(bar, "://") && (!strncasecmp(tail, ".mp3", 4) || !strncasecmp(tail, ".m4a", 4) ||
+                               !strncasecmp(tail, ".wav", 4) || !strncasecmp(tail, ".aac", 4))) {
+        static char enc[URL_MAX];
+        url_encode(bar, enc, sizeof(enc) - 32);
+        snprintf(url, sizeof(url), YT_URL "d?u=%.720s", enc);
+        navigate(url, NULL, NAV_PUSH, 0);
+        return;
+    }
     if (strstr(bar, "://") || !strncmp(bar, "about:", 6)) navigate(bar, NULL, NAV_PUSH, 0);
     else if (strchr(bar, '.') && !strchr(bar, ' ')) {
         snprintf(url, sizeof(url), "https://%.700s", bar);
@@ -1560,12 +1599,85 @@ static void save_offline(void) {
     dirty |= D_BAR;
 }
 
+static void unescape(const char *s, char *out, size_t n) {
+    size_t len = 0;
+    for (; *s && *s != '&' && len + 1 < n; s++) {
+        if (*s == '%' && s[1] && s[2]) {
+            char h[3] = { s[1], s[2], 0 };
+            out[len++] = (char)strtol(h, NULL, 16);
+            s += 2;
+        } else out[len++] = *s == '+' ? ' ' : *s;
+    }
+    out[len] = 0;
+}
+
+// [Stream] / [Save to SD] / a file in Downloads
+static void audio_action(const char *a) {
+    static char src[DL_URL_MAX], title[96], name[256];
+    const char *ext = "mp3", *ref = "https://www.youtube.com/";
+    int save = !strncmp(a, "save?", 5);
+    if (!strcmp(a, "cancel")) { download_cancel(); return; }
+    if (!strncmp(a, "file?n=", 7)) {
+        unescape(a + 7, name, sizeof(name));
+        if (strchr(name, '/')) return;
+        snprintf(src, sizeof(src), "/sdcard/downloads/%s", name);
+        audio_play(src, name, NULL);
+        return;
+    }
+    const char *u = strstr(a, "?u="), *id = strstr(a, "?id="), *n = strstr(a, "&n=");
+    if (u) {                                            // a pasted or linked audio URL
+        unescape(u + 3, src, sizeof(src));
+        const char *slash = strrchr(src, '/'), *dot = strrchr(src, '.');
+        snprintf(title, sizeof(title), "%.*s", (int)strcspn(slash ? slash + 1 : src, ".?"), slash ? slash + 1 : src);
+        if (dot && !strncasecmp(dot, ".m4a", 4)) ext = "m4a";
+        else if (dot && !strncasecmp(dot, ".wav", 4)) ext = "wav";
+        else if (dot && !strncasecmp(dot, ".aac", 4)) ext = "aac";
+        ref = NULL;
+    } else if (id && n) {
+        char vid[12];
+        snprintf(vid, sizeof(vid), "%.11s", id + 4);
+        if (!youtube_format(vid, atoi(n + 3), src, title, sizeof(title), &ext)) { note("Reload the format page"); return; }
+    } else return;
+    if (save) note(download_start(src, title, ext, ref) ? "Download started" : "Download busy or no SD");
+    else audio_play(src, title, ref);
+}
+
+// Status bar: download progress and playback errors
+static void audio_tick(void) {
+    static int64_t next;
+    static dl_state_t was;
+    static au_state_t au_was;
+    if (esp_timer_get_time() < next) return;
+    next = esp_timer_get_time() + 1000000;
+    static dl_status_t d;
+    static au_status_t a;
+    char s[64];
+    download_status(&d);
+    audio_status(&a);
+    if (d.state == DL_RUNNING) { snprintf(s, sizeof(s), "SD %u / %u KB", (unsigned)d.kb, (unsigned)d.total_kb); note(s); }
+    else if (was == DL_RUNNING) {
+        snprintf(s, sizeof(s), "%s %.40s", d.state == DL_DONE ? "Saved" : "Download:", d.error);
+        note(s);
+    }
+    was = d.state;
+    if (a.state != au_was && (a.state == AU_ERROR || a.state == AU_PLAYING || a.state == AU_BUFFERING)) {
+        snprintf(s, sizeof(s), "%.60s", a.state == AU_ERROR ? a.info : a.state == AU_PLAYING ? "Playing" : "Buffering");
+        note(s);
+    }
+    au_was = a.state;
+}
+
 static void follow(const char *link) {
     static char img[URL_MAX];
     if (link[0] == '#') { jump_anchor(link + 1); return; }
     // Actions work only on the built-in pages that offer them, never on web pages
     if (!strncmp(link, DELETE_URL, strlen(DELETE_URL))) {
         if (!strcmp(TAB.url, "about:history")) { storage_delete_page(link + strlen(DELETE_URL)); reload(); }
+        return;
+    }
+    if (!strncmp(link, AU_URL, strlen(AU_URL))) {         // only our own pages can use these
+        if (!strcmp(TAB.url, "about:history") || !strncmp(TAB.url, YT_URL, strlen(YT_URL)))
+            audio_action(link + strlen(AU_URL));
         return;
     }
     if (!strncmp(link, COPY_URL, strlen(COPY_URL))) {
@@ -1735,6 +1847,12 @@ static void pop_action(int row, int dir) {
         case P_THEME: settings.dark = !settings.dark; dirty = D_ALL; break;
         case P_SEARCH: cycle_engine(dir); return;
         case P_ZOOM: set_zoom((settings.zoom + (dir < 0 ? ZOOM_STEPS - 1 : 1)) % ZOOM_STEPS); return;   // cycles
+        case P_VOL:
+            settings.volume += dir * 10;
+            settings.volume = settings.volume < 0 ? 0 : settings.volume > 100 ? 100 : settings.volume;
+            audio_set_volume(settings.volume);
+            break;
+        case P_PLAY: if (dir < 0) audio_pause_toggle(); else audio_stop(); return;
         case P_NEXT: show_popover(0); next_wifi(); return;
         case P_SAVE: show_popover(0); save_offline(); return;
         case P_SEARX:
@@ -1793,6 +1911,7 @@ static void on_key(const ps2_event_t *e) {
     int ctrl = e->mods & PS2_MOD_CTRL, back_tab = (e->mods & PS2_MOD_SHIFT) != 0;
     if (status[0]) { status[0] = 0; dirty |= D_BAR; }
     if (e->hid == 0x45) exit_to_menu();                                   // F12
+    if (repaint_key(e)) { repaint(); return; }                            // Ctrl+Alt+R
     if (e->hid == 0x42) { lcd_blank(1); return; }                         // F9
     if (ctrl && (e->hid == 0x52 || e->hid == 0x51)) { set_brightness(e->hid == 0x52 ? 10 : -10); return; }
     if (ctrl && (e->hid == 0x2D || e->hid == 0x56)) { set_zoom(settings.zoom - 1); return; }      // Ctrl+-
@@ -1806,9 +1925,9 @@ static void on_key(const ps2_event_t *e) {
         if (e->hid == 0x29) show_popover(0);
         else if (e->hid == 0x52 && pop_sel > 0) pop_sel--;
         else if (e->hid == 0x51 && pop_sel < POP_ROWS - 1) pop_sel++;
-        else if (e->hid == 0x50 && pop_sel <= P_ZOOM) pop_action(pop_sel, -1);
-        else if (e->hid == 0x4F && pop_sel <= P_ZOOM) pop_action(pop_sel, 1);
-        else if (e->hid == 0x28 || e->hid == 0x58) pop_action(pop_sel, 1);
+        else if (e->hid == 0x50 && pop_sel <= P_PLAY) pop_action(pop_sel, -1);
+        else if (e->hid == 0x4F && pop_sel <= P_PLAY) pop_action(pop_sel, 1);
+        else if (e->hid == 0x28 || e->hid == 0x58) pop_action(pop_sel, pop_sel == P_PLAY ? -1 : 1);
         dirty |= D_VIEW;
         return;
     }
@@ -1913,7 +2032,8 @@ static void click(void) {
         if (hit(POP_X, BAR_H + 2, POP_W, POP_ROWS * ROW_H)) {
             pop_sel = (my - BAR_H - 2) / ROW_H;
             dirty |= D_VIEW;
-            pop_action(pop_sel, pop_sel == P_BRIGHT && mx < POP_X + 8 + 17 * 6 ? -1 : 1);
+            pop_action(pop_sel, ((pop_sel == P_BRIGHT || pop_sel == P_VOL) && mx < POP_X + 8 + 17 * 6) ||
+                                (pop_sel == P_PLAY && mx < POP_X + 8 + 15 * 6) ? -1 : 1);
             return;
         }
         if (mx >= POP_X && my >= BAR_H && my < BAR_H + POP_H) return;
@@ -1979,10 +2099,10 @@ static void wifi_menu(void) {
     dirty = D_ALL;
 }
 
+// Middle click only closes a tab; anywhere else it does nothing
 static void middle_click(void) {
     int i = mx / 74;
     if (my < TAB_H && i < TAB_MAX && tabs[i].used) close_tab(i);
-    else repaint();
 }
 
 static void browser_loop(void) {
@@ -2018,9 +2138,10 @@ static void browser_loop(void) {
         boot_button_poll();
         if (hotplug()) moved = 1;
         if (loader_poll(&result)) finish_load(&result);
+        if (moved) move_pointer();          // once, after the queue is drained; later flushes include it
         if (moved) update_hover();
+        audio_tick();
         if (dirty) redraw();
-        if (moved) move_pointer();
         if (popover) heartbeat(POP_X + POP_W - 30, BAR_H + POP_H - 16);
         vTaskDelay(LOOP_TICKS);
     }
@@ -2046,6 +2167,8 @@ static void browser_task(void *arg) {
     }
     step(1);
     storage_init();                                  // a missing card just returns
+    audio_init();
+    audio_set_volume(settings.volume);
     page_zoom = settings.zoom + 1;
     lcd_brightness_step(settings.brightness - lcd_brightness_step(0));
     vTaskDelay(pdMS_TO_TICKS(400));                  // devices need time after power-on

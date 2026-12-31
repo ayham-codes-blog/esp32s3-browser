@@ -28,7 +28,7 @@
 #define SAVED_  DIR_ "/saved"
 #define DOWN_   "/sdcard/downloads"
 
-settings_t settings = { .brightness = 100, .dark = 1, .engine = 0, .zoom = 1, .searx = SEARX_DEFAULT };
+settings_t settings = { .brightness = 100, .dark = 1, .engine = ENGINE_FROGFIND, .zoom = 1, .searx = SEARX_DEFAULT, .volume = 60 };
 static int ready, nmarks, nhist;
 static entry_t *marks, *hist;                   // hist[0] is the oldest
 
@@ -43,7 +43,7 @@ static void mount(void) {
     sdspi_device_config_t dev = SDSPI_DEVICE_CONFIG_DEFAULT();
     dev.gpio_cs = SD_CS;
     dev.host_id = SPI3_HOST;
-    esp_vfs_fat_mount_config_t mc = { .format_if_mount_failed = false, .max_files = 5 };
+    esp_vfs_fat_mount_config_t mc = { .format_if_mount_failed = false, .max_files = 8 };
     sdmmc_card_t *card = NULL;
     if (esp_vfs_fat_sdspi_mount("/sdcard", &host, &dev, &mc, &card) != ESP_OK) {
         spi_bus_free(SPI3_HOST);
@@ -103,8 +103,9 @@ static void set_entry(entry_t *e, const char *url, const char *title) {
 void storage_save_settings(void) {
     FILE *f = begin_save();
     if (!f) return;
-    fprintf(f, "brightness=%d\ndark=%d\nengine=%d\nzoom_step=%d\nsearx_base=%s\n",
-            settings.brightness, settings.dark, settings.engine, settings.zoom, settings.searx);
+    fprintf(f, "brightness=%d\ndark=%d\nsearch2=%d\nzoom_step=%d\nsearx_base=%s\npiped_base=%s\ninvidious_base=%s\nvolume=%d\n",
+            settings.brightness, settings.dark, settings.engine, settings.zoom, settings.searx,
+            settings.piped, settings.invid, settings.volume);
     end_save(f, DIR_ "/settings.cfg");
 }
 
@@ -116,7 +117,16 @@ static void load_settings(void) {
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "brightness=%d", &v) == 1) settings.brightness = v < 10 ? 10 : v > 100 ? 100 : v;
         else if (sscanf(line, "dark=%d", &v) == 1) settings.dark = v != 0;
-        else if (sscanf(line, "engine=%d", &v) == 1) settings.engine = v >= 0 && v < ENGINE_COUNT ? v : 0;
+        else if (sscanf(line, "search2=%d", &v) == 1) settings.engine = v >= 0 && v < ENGINE_COUNT ? v : ENGINE_FROGFIND;
+        else if (sscanf(line, "search=%d", &v) == 1)            // before Openverse, Mojeek was 6
+            settings.engine = v == 6 ? 7 : v >= 0 && v < 6 ? v : ENGINE_FROGFIND;
+        else if (sscanf(line, "volume=%d", &v) == 1) settings.volume = v < 0 ? 0 : v > 100 ? 100 : v;
+        else if (!strncmp(line, "piped_base=", 11)) { chomp(line); snprintf(settings.piped, sizeof(settings.piped), "%s", line + 11); }
+        else if (!strncmp(line, "invidious_base=", 15)) { chomp(line); snprintf(settings.invid, sizeof(settings.invid), "%s", line + 15); }
+        else if (sscanf(line, "engine=%d", &v) == 1) {        // older file: 0 was the old default (DuckDuckGo)
+            // 4 and 5 (SearXNG, Commons) have since swapped places
+            settings.engine = v == 4 ? 5 : v == 5 ? 4 : v == 6 ? 7 : v > 0 && v < 4 ? v : ENGINE_FROGFIND;
+        }
         else if (sscanf(line, "zoom_step=%d", &v) == 1) settings.zoom = v < 0 ? 0 : v >= ZOOM_STEPS ? ZOOM_STEPS - 1 : v;
         else if (!strncmp(line, "searx_base=", 11)) {
             chomp(line);
@@ -385,4 +395,12 @@ int storage_save_download(const char *url, const void *data, size_t len, char *p
     sanitize(seg, name, sizeof(name));
     snprintf(path, n, DOWN_ "/%s-%08x.%s", name, hash_of(url), ext);
     return write_file(path, NULL, data, len);
+}
+
+void storage_list_downloads(void (*cb)(const char *name, void *ctx), void *ctx) {
+    DIR *d = ready ? opendir(DOWN_) : NULL;
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d)) != NULL;)
+        if (e->d_name[0] != '.') cb(e->d_name, ctx);
+    closedir(d);
 }

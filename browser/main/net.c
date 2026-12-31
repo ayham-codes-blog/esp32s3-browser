@@ -18,6 +18,8 @@
 #include "net.h"
 #include "page.h"
 #include "storage.h"
+#include "imgsearch.h"
+#include "youtube.h"
 
 #define MAX_DOWNLOAD (768 * 1024)
 #define MAX_PAGE     (1536 * 1024)
@@ -375,6 +377,20 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
             continue;
         }
 
+        // An audio reply (web radio) is never buffered: offer the Stream / Save page instead
+        if (!image && max == MAX_DOWNLOAD && !strncasecmp(hdr->type, "audio/", 6)) {
+            snprintf(r->type, sizeof(r->type), "text/html");
+            r->body = heap_caps_malloc(URL_MAX * 8, MALLOC_CAP_SPIRAM);
+            char *enc = heap_caps_malloc(URL_MAX * 3, MALLOC_CAP_SPIRAM);
+            drop(k);
+            if (r->body && enc) {
+                url_encode(r->url, enc, URL_MAX * 3);
+                r->len = snprintf(r->body, URL_MAX * 8, "<title>Audio</title><p><a href='" YT_URL "d?u=%s'>Open audio link</a></p>", enc);
+                ok = 1;
+            }
+            free(enc);
+            break;
+        }
         r->body = heap_caps_malloc(max + 1, MALLOC_CAP_SPIRAM);
         if (!r->body) { strcpy(r->error, "out of memory"); drop(k); break; }
         int late = 0;
@@ -461,7 +477,17 @@ static int save_image(const char *url, net_resp_t *r) {
     return local_page(r, url, msg);
 }
 
+int net_fetch_raw(const char *url, const char *post_body, net_resp_t *r) {
+    return request(url, post_body, r, 0, MAX_DOWNLOAD);
+}
+
 int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
+    if (!strncmp(url, YT_URL, strlen(YT_URL))) {
+        char *h = youtube_page(url);
+        int made = local_page(r, url, h ? h : "Out of memory");
+        free(h);
+        return made;
+    }
     if (!strncmp(url, IMGVIEW_URL, strlen(IMGVIEW_URL))) return local_page(r, url, " ");
     if (!strncmp(url, SAVE_URL, strlen(SAVE_URL))) return save_image(url, r);
     if (!strncmp(url, SAVED_URL, strlen(SAVED_URL))) {
@@ -474,7 +500,7 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
         r->len = len;
         return 1;
     }
-    int ok = request(url, post_body, r, 0, MAX_DOWNLOAD);
+    int ok = imgsearch_fetch(url, post_body, r);
     if (ok) snprintf(doc_url, sizeof(doc_url), "%s", r->url);
     return ok;
 }

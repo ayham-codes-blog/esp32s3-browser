@@ -944,9 +944,11 @@ static int searx_json(const char *s, const char *e, shot_t *sh) {
     for (a = js_ws(a + 1, e); a < e && *a == '{' && n < SHOTS; a = js_ws(js_skip(a, e), e)) {
         shot_t *x = &sh[n];
         js_str(js_get(a, e, "img_src"), e, x->img, sizeof(x->img));
+        int openverse = !x->img[0];                             // Openverse: url is the image
+        if (openverse) js_str(js_get(a, e, "url"), e, x->img, sizeof(x->img));
         js_str(js_get(a, e, "thumbnail_src"), e, x->thumb, sizeof(x->thumb));
         if (!x->thumb[0]) js_str(js_get(a, e, "thumbnail"), e, x->thumb, sizeof(x->thumb));
-        js_str(js_get(a, e, "url"), e, x->src, sizeof(x->src));
+        js_str(js_get(a, e, openverse ? "foreign_landing_url" : "url"), e, x->src, sizeof(x->src));
         js_str(js_get(a, e, "title"), e, x->title, sizeof(x->title));
         if (x->img[0]) n++;
     }
@@ -1072,7 +1074,8 @@ static char *image_page(const char *body, size_t len, const char *base, size_t *
     int commons = strstr(base, "commons.wikimedia.org/w/api.php") != NULL;
     int searx = strstr(base, "/search?") && strstr(base, "categories=images");
     int mojeek = strstr(base, "mojeek.com/search") && strstr(base, "fmt=images");
-    if (!view && !commons && !searx && !mojeek) return NULL;
+    int openverse = strstr(base, "api.openverse.org/v1/images") != NULL;
+    if (!view && !commons && !searx && !mojeek && !openverse) return NULL;
 
     out_t o = { heap_caps_malloc(GEN_MAX, MALLOC_CAP_SPIRAM), 0 };
     shot_t *sh = heap_caps_calloc(SHOTS, sizeof(*sh), MALLOC_CAP_SPIRAM);
@@ -1104,6 +1107,11 @@ static char *image_page(const char *body, size_t len, const char *base, size_t *
         int n = json ? (commons ? commons_json(body, e, sh, &matches) : searx_json(body, e, sh))
                      : commons ? 0 : html_shots(body, e, base, sh);
         put(&o, "<title>Images</title>");
+        if (searx) {                                            // which host answered
+            char host[96];
+            snprintf(host, sizeof(host), "<p>%.*s, HTTP %d</p>", (int)(strstr(base, "/search?") - base), base, page_status);
+            put(&o, host);
+        }
         if (searx && !json && n) put(&o, "<p>JSON is off here: showing the HTML results.</p>");
         if (!n) {
             char line[160], why[96] = "";

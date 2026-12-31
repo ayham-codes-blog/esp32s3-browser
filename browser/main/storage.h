@@ -5,11 +5,13 @@
 #include "url.h"
 
 typedef struct { char url[URL_MAX]; char title[48]; } entry_t;
-#define ENGINE_COUNT 7               // 0..3 web, 4 SearXNG images, 5 Commons, 6 Mojeek images
+#define ENGINE_COUNT 9               // 0..3 web, 4 Commons, 5 SearXNG, 6 Openverse, 7 Mojeek, 8 YouTube
+#define ENGINE_YOUTUBE 8
+#define ENGINE_FROGFIND 3            // the default
 #define SEARX_DEFAULT "https://searx.be"
 // zoom is the text size step: 0..4 = 0.5x, 1x, 1.5x, 2x, 2.5x
 #define ZOOM_STEPS 5
-typedef struct { int brightness, dark, engine, zoom; char searx[128]; } settings_t;
+typedef struct { int brightness, dark, engine, zoom; char searx[128], piped[128], invid[128]; int volume; } settings_t;
 #define BOOKMARK_MAX 32
 #define HISTORY_MAX  64
 
@@ -45,5 +47,6 @@ void history_clear(void);
 int   storage_save_page(const char *title, const char *url, int plain, const char *html, size_t len);
 void  storage_list_saved(void (*cb)(const char *name, void *ctx), void *ctx);
 char *storage_load_page(const char *name, size_t *len);      // PSRAM, NUL terminated; NULL if missing
+void  storage_list_downloads(void (*cb)(const char *name, void *ctx), void *ctx);
 void  storage_delete_page(const char *name);
 int   storage_save_download(const char *url, const void *data, size_t len, char *path, size_t n);

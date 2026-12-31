@@ -20,6 +20,8 @@ enum { PS2_EV_KEY = 1, PS2_EV_MOUSE = 2 };
 #define PS2_GONE_MS   300     // clock held low this long means the socket is empty
 #define PS2_RETRY_MS  3000    // wait after a failed identify
 #define PS2_BTN_MS    20      // a button state must hold this long (longer than one 10 ms frame)
+#define PS2_WHEEL_MAX 2       // largest wheel delta a real packet carries here
+#define PS2_WHEEL_MS  200     // two wheel packets this close together confirm each other
 
 typedef struct {
     uint8_t type;
@@ -38,6 +40,8 @@ typedef struct {
     uint8_t armed, id, misses, last_byte, announce;
     uint8_t btn, btn_cand;              // accepted and not yet confirmed button states
     uint32_t btn_ms;
+    int8_t wheel_dir;                   // direction of the previous packet's wheel delta, 0 if none
+    uint32_t wheel_ms;
     uint32_t rx_ms, pkt_ms, check_ms, due_ms, low_ms;
     uint8_t low_n;                      // consecutive checks that found the clock low
     volatile uint32_t qms[256];          // arrival time of each queued byte
@@ -144,6 +148,7 @@ static int ps2_setup_mouse(ps2_port_t *p) {
     p->head = p->tail = 0;
     p->pkt_n = p->misses = p->last_byte = 0;
     p->btn = p->btn_cand = 0;
+    p->wheel_dir = 0;
     p->rx_ms = ps2_now();
     p->kind = PS2_MOUSE;
     return 1;
@@ -202,6 +207,7 @@ static void ps2_forget(ps2_port_t *p) {
     p->kind = PS2_NONE;
     p->pkt_n = p->brk = p->ext = p->mods = p->caps = p->last_byte = 0;
     p->btn = p->btn_cand = 0;
+    p->wheel_dir = 0;
     p->due_ms = 0;
     p->low_n = 0;
 }
@@ -340,17 +346,24 @@ static int ps2_poll(ps2_event_t *e) {
             if (p->pkt_n < p->packet_len) continue;
             p->pkt_n = 0;
             p->last_byte = 0;
+            int dx = (int)p->pkt[1] - ((p->pkt[0] & 0x10) ? 256 : 0);
+            int dy = -((int)p->pkt[2] - ((p->pkt[0] & 0x20) ? 256 : 0));
             if (p->packet_len == 4) {
                 int z = p->id == 4 ? ((p->pkt[3] & 0x0F) ^ 8) - 8 : (int8_t)p->pkt[3];
-                // A real wheel step is small: anything else means the packet is out of step, so drop
-                // all of it (its buttons and motion are garbage too)
-                if (z > 8 || z < -8) continue;
-                e->wheel = z > 0 ? 1 : z < 0 ? -1 : 0;
+                // A real wheel step is small. A shifted packet often puts a header byte (0x08...) here,
+                // which would scroll down: drop all of it, its buttons and motion are garbage too
+                if (z > PS2_WHEEL_MAX || z < -PS2_WHEEL_MAX) { p->wheel_dir = 0; continue; }
+                int8_t dir = z > 0 ? 1 : z < 0 ? -1 : 0;
+                // A wheel turn with the mouse still counts at once; with motion it must repeat
+                int repeat = dir == p->wheel_dir && p->rx_ms - p->wheel_ms <= PS2_WHEEL_MS;
+                if (dir && ((!dx && !dy) || repeat)) e->wheel = dir;
+                p->wheel_dir = dir;
+                p->wheel_ms = p->rx_ms;
             }
             e->type = PS2_EV_MOUSE;
             e->buttons = ps2_debounce(p, p->pkt[0] & 7, p->rx_ms);
-            e->dx = (int)p->pkt[1] - ((p->pkt[0] & 0x10) ? 256 : 0);
-            e->dy = -((int)p->pkt[2] - ((p->pkt[0] & 0x20) ? 256 : 0));
+            e->dx = dx;
+            e->dy = dy;
             if (e->dx || e->dy || e->wheel || (p->pkt[0] & 7)) ps2_input_count++;
             return 1;
         }
