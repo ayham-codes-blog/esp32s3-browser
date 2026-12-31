@@ -28,7 +28,7 @@
 #define SAVED_  DIR_ "/saved"
 #define DOWN_   "/sdcard/downloads"
 
-settings_t settings = { .brightness = 100, .dark = 1, .engine = 0, .searx = SEARX_DEFAULT };
+settings_t settings = { .brightness = 100, .dark = 1, .engine = 0, .zoom = 1, .searx = SEARX_DEFAULT };
 static int ready, nmarks, nhist;
 static entry_t *marks, *hist;                   // hist[0] is the oldest
 
@@ -103,7 +103,7 @@ static void set_entry(entry_t *e, const char *url, const char *title) {
 void storage_save_settings(void) {
     FILE *f = begin_save();
     if (!f) return;
-    fprintf(f, "brightness=%d\ndark=%d\nengine=%d\nzoom=%d\nsearx_base=%s\n",
+    fprintf(f, "brightness=%d\ndark=%d\nengine=%d\nzoom_step=%d\nsearx_base=%s\n",
             settings.brightness, settings.dark, settings.engine, settings.zoom, settings.searx);
     end_save(f, DIR_ "/settings.cfg");
 }
@@ -117,7 +117,7 @@ static void load_settings(void) {
         if (sscanf(line, "brightness=%d", &v) == 1) settings.brightness = v < 10 ? 10 : v > 100 ? 100 : v;
         else if (sscanf(line, "dark=%d", &v) == 1) settings.dark = v != 0;
         else if (sscanf(line, "engine=%d", &v) == 1) settings.engine = v >= 0 && v < ENGINE_COUNT ? v : 0;
-        else if (sscanf(line, "zoom=%d", &v) == 1) settings.zoom = v != 0;
+        else if (sscanf(line, "zoom_step=%d", &v) == 1) settings.zoom = v < 0 ? 0 : v >= ZOOM_STEPS ? ZOOM_STEPS - 1 : v;
         else if (!strncmp(line, "searx_base=", 11)) {
             chomp(line);
             if (line[11]) snprintf(settings.searx, sizeof(settings.searx), "%s", line + 11);
@@ -126,15 +126,52 @@ static void load_settings(void) {
     fclose(f);
 }
 
+// Sites that work without JavaScript
+static const char *const SEED[][2] = {
+    // search and reference
+    { "http://frogfind.com/", "FrogFind" },
+    { "https://en.wikipedia.org/wiki/Main_Page", "Wikipedia" },
+    { "https://simple.wikipedia.org/wiki/Main_Page", "Simple Wikipedia" },
+    { "https://en.wiktionary.org/wiki/Wiktionary:Main_Page", "Wiktionary" },
+    { "https://search.marginalia.nu/", "Marginalia" },
+    { "https://wiby.me/", "Wiby" },
+    // news and tech
+    { "http://68k.news/", "68k.news" },
+    { "https://news.ycombinator.com/", "Hacker News" },
+    { "https://lobste.rs/", "Lobsters" },
+    { "https://text.npr.org/", "NPR Text" },
+    { "https://lite.cnn.com/", "CNN Lite" },
+    { "https://www.cbc.ca/lite/news", "CBC Lite" },
+    { "https://legiblenews.com/", "Legiblenews" },
+    // weather, books and tools
+    { "http://wttr.in/Hama?T&0", "wttr.in Hama" },
+    { "https://www.gutenberg.org/", "Project Gutenberg" },
+    { "https://www.rfc-editor.org/rfc-index.html", "RFC Index" },
+    { "http://info.cern.ch/", "Info.cern.ch" },
+    { "https://lite.duckduckgo.com/lite/", "DuckDuckGo Lite" },
+};
+_Static_assert(sizeof(SEED) / sizeof(SEED[0]) <= BOOKMARK_MAX, "too many default bookmarks");
+
+static void seed_marks(void) {
+    nmarks = (int)(sizeof(SEED) / sizeof(SEED[0]));
+    for (int i = 0; i < nmarks; i++) set_entry(&marks[i], SEED[i][0], SEED[i][1]);
+}
+
+int bookmark_reset(void) {
+    if (!marks) return 0;
+    if (ready) {                                        // keep the old list, in case it had your own links
+        struct stat st;
+        if (!stat(DIR_ "/bookmarks.txt", &st)) {
+            unlink(DIR_ "/bookmarks.bak");
+            rename(DIR_ "/bookmarks.txt", DIR_ "/bookmarks.bak");
+        }
+    }
+    seed_marks();
+    save_list(DIR_ "/bookmarks.txt", marks, nmarks);
+    return ready;
+}
+
 void storage_init(void) {
-    static const char *const SEED[][2] = {
-        { "https://en.wikipedia.org/wiki/Main_Page", "Wikipedia" },
-        { "https://lite.duckduckgo.com/lite/", "DuckDuckGo Lite" },
-        { "https://www.google.com/webhp?gbv=1", "Google Basic" },
-        { "https://news.ycombinator.com/", "Hacker News" },
-        { "http://frogfind.com/", "FrogFind" },
-        { "http://68k.news/", "68k.news" },
-    };
     marks = heap_caps_calloc(BOOKMARK_MAX, sizeof(entry_t), MALLOC_CAP_SPIRAM);
     hist = heap_caps_calloc(HISTORY_MAX, sizeof(entry_t), MALLOC_CAP_SPIRAM);
     if (!marks || !hist) return;
@@ -143,8 +180,7 @@ void storage_init(void) {
     load_settings();
     nmarks = load_list(DIR_ "/bookmarks.txt", marks, BOOKMARK_MAX);
     if (nmarks < 0) {                           // first run, or no card
-        nmarks = (int)(sizeof(SEED) / sizeof(SEED[0]));
-        for (int i = 0; i < nmarks; i++) set_entry(&marks[i], SEED[i][0], SEED[i][1]);
+        seed_marks();
         save_list(DIR_ "/bookmarks.txt", marks, nmarks);
     }
     nhist = load_list(DIR_ "/history.txt", hist, HISTORY_MAX);

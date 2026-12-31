@@ -119,45 +119,43 @@ void lcd_frame(int x, int y, int w, int h, uint16_t c) {
     lcd_fill(x, y, 1, h, c); lcd_fill(x + w - 1, y, 1, h, c);
 }
 
-// 1.25x: cells alternate 7 and 8 px (times scale), 15 px tall
-static void text_zoomed(int x, int y, const char *s, int n, uint16_t fg, int scale, int style) {
-    int ch = 15 * scale, i = 0;
-    for (; i < n && s[i]; i++) {
-        uint8_t c = (uint8_t)s[i];
-        if (c < 32 || c > 126) c = '?';
-        int x0 = x + i * 15 * scale / 2, cw = x + (i + 1) * 15 * scale / 2 - x0;
-        for (int dy = 0; dy < ch; dy++) {
-            int row = dy * FONT_H / ch;
-            uint8_t bits = FONT6X12[c - 32][row];
-            int slant = (style & ST_ITALIC) && row < 6 ? 1 : 0;
-            for (int dx = 0; dx < cw; dx++) {
-                if (!(bits & (1 << (FONT_W - 1 - dx * FONT_W / cw)))) continue;
-                px(x0 + dx + slant, y + dy, fg);
-                if (style & ST_BOLD) px(x0 + dx + slant + 1, y + dy, fg);
-            }
+// One character in a cw x ch cell. hs = size in halves (ch = 6 * hs); hs == 1 is the tiny 0.5x text.
+static void glyph(int x, int y, uint8_t c, uint16_t fg, int hs, int style) {
+    int cw = text_cw(hs), ch = 6 * hs;
+    if (c < 32 || c == 127) c = '?';
+    if (hs == 1 && c < 128) {                               // dedicated 3x5 font: still readable
+        unsigned bits = FONT3X5[c - 32];
+        for (int row = 0; row < 5; row++)
+            for (int col = 0; col < 3; col++)
+                if (bits & (1u << (14 - row * 3 - col))) {
+                    px(x + col, y + row, fg);
+                    if (style & ST_BOLD) px(x + col + 1, y + row, fg);
+                }
+        return;
+    }
+    const uint8_t *src = c >= 128 ? ARABIC6X12[c - 128] : FONT6X12[c - 32];
+    for (int dy = 0; dy < ch; dy++) {
+        int row = dy * FONT_H / ch;
+        uint8_t bits = src[row];
+        if (hs == 1) bits |= src[row + 1];                  // tiny Arabic: merge row pairs
+        int slant = (style & ST_ITALIC) && row < 6 && c < 128 ? 1 : 0;
+        for (int dx = 0; dx < cw; dx++) {
+            int col = dx * FONT_W / cw, end = (dx + 1) * FONT_W / cw;
+            unsigned mask = 1u << (FONT_W - 1 - col);
+            for (int k = col + 1; k < end; k++) mask |= 1u << (FONT_W - 1 - k);    // shrinking loses no stroke
+            if (!(bits & mask)) continue;
+            px(x + dx + slant, y + dy, fg);
+            if (style & ST_BOLD && c < 128) px(x + dx + slant + 1, y + dy, fg);
         }
     }
-    if (style & ST_UNDERLINE) lcd_fill(x, y + 11 * ch / FONT_H, i * 15 * scale / 2, 1, fg);
 }
 
+// Bytes 0x80..0xFF are the Arabic glyph codes from font.h, already shaped and in screen order.
+// scale is a whole multiple of 6x12, or with ST_ZOOM a size in halves (page text).
 void lcd_text(int x, int y, const char *s, int n, uint16_t fg, int scale, int style) {
-    if (style & ST_ZOOM) { text_zoomed(x, y, s, n, fg, scale, style); return; }
-    int start = x;
-    for (int i = 0; i < n && s[i]; i++, x += FONT_W * scale) {
-        uint8_t c = (uint8_t)s[i];
-        if (c < 32 || c > 126) c = '?';
-        for (int row = 0; row < FONT_H; row++) {
-            uint8_t bits = FONT6X12[c - 32][row];
-            int slant = (style & ST_ITALIC) && row < 6 ? 1 : 0;
-            for (int col = 0; col < FONT_W; col++) {
-                if (!(bits & (1 << (FONT_W - 1 - col)))) continue;
-                for (int dy = 0; dy < scale; dy++)
-                    for (int dx = 0; dx < scale + ((style & ST_BOLD) ? 1 : 0); dx++)
-                        px(x + col * scale + dx + slant, y + row * scale + dy, fg);
-            }
-        }
-    }
-    if (style & ST_UNDERLINE) lcd_fill(start, y + 11 * scale, x - start, 1, fg);
+    int hs = style & ST_ZOOM ? scale : 2 * scale, cw = text_cw(hs), start = x;
+    for (int i = 0; i < n && s[i]; i++, x += cw) glyph(x, y, (uint8_t)s[i], fg, hs, style);
+    if (style & ST_UNDERLINE) lcd_fill(start, y + (hs == 1 ? 6 : 11 * hs / 2), x - start, 1, fg);
 }
 
 void lcd_blit(int x, int y, int w, int h, const uint16_t *src) {

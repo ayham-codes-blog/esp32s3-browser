@@ -73,6 +73,7 @@ static void run(job_t *j, load_result_t *res) {
         res->status = r->status;
 
         int made;
+        page_status = r->status;
         if (!strncasecmp(r->type, "image/", 6)) {
             char *wrap = heap_caps_malloc(URL_MAX + 64, MALLOC_CAP_SPIRAM);
             if (wrap) snprintf(wrap, URL_MAX + 64, "<img alt='unsupported image' src=\"%s\">", res->url);

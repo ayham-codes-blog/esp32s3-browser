@@ -7,6 +7,8 @@
 typedef struct { char url[URL_MAX]; char title[48]; } entry_t;
 #define ENGINE_COUNT 7               // 0..3 web, 4 SearXNG images, 5 Commons, 6 Mojeek images
 #define SEARX_DEFAULT "https://searx.be"
+// zoom is the text size step: 0..4 = 0.5x, 1x, 1.5x, 2x, 2.5x
+#define ZOOM_STEPS 5
 typedef struct { int brightness, dark, engine, zoom; char searx[128]; } settings_t;
 #define BOOKMARK_MAX 32
 #define HISTORY_MAX  64
@@ -32,6 +34,7 @@ int  bookmark_count(void);
 const entry_t *bookmark_get(int i);
 int  bookmark_has(const char *url);
 void bookmark_toggle(const char *url, const char *title);
+int  bookmark_reset(void);                      // default list; the old file becomes bookmarks.bak. 0 = RAM only
 
 int  history_count(void);
 const entry_t *history_get(int i);              // 0 = newest

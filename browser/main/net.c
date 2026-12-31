@@ -24,20 +24,20 @@
 #define MAX_SAVE     (3 * 1024 * 1024)
 #define MAX_COOKIES  96                 // all hosts together
 #define HOST_COOKIES 16                 // per host
-#define IMAGE_MS     4000
-#define CONNS        2                  // kept-alive connections
+#define IMAGE_MS     10000              // per image attempt; weak Wi-Fi needs it
 #define UA_BROWSER "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 #define UA_WIKI    "ESP32S3-Browser/2.5 (https://github.com/ayham-codes-blog/esp32s3-browser)"
 
 typedef struct { char host[64], name[48], value[512]; uint8_t secure, host_only; unsigned seq; } cookie_t;
 typedef struct { char location[URL_MAX], type[64], encoding[16], host[64]; int close, retry_after; } hdr_t;
-typedef struct { char origin[96]; esp_http_client_handle_t c; unsigned used; } conn_t;
+typedef struct { char origin[96]; esp_http_client_handle_t c; int once; } conn_t;
 
 volatile bool cancel_load;
 static cookie_t *jar;
-static unsigned jar_seq, conn_seq;
-static conn_t conns[CONNS];
-static hdr_t *hdr;                      // shared by the kept-alive clients; only the loader task fetches
+static unsigned jar_seq;
+static conn_t conn;                      // one live connection, so only one TLS session holds memory
+static char last_origin[96];             // origin of the previous request
+static hdr_t *hdr;                       // used by the client's events; only the loader task fetches
 static char doc_url[URL_MAX];           // last page fetched, for Referer
 static int64_t wiki_at;                 // last Wikimedia image request
 static EventGroupHandle_t events;
@@ -221,30 +221,14 @@ static int is_wiki(const char *host) {
     return 0;
 }
 
-// Wikimedia answers 429 to non-standard thumbnail widths: round ".../123px-name" up to the next step
-static void snap_thumb(char *url, size_t n) {
-    static const int STEP[] = { 20, 40, 60, 120, 250, 330, 500, 960, 1280, 1920, 3840 };
-    if (!strstr(url, "://upload.wikimedia.org/") || !strstr(url, "/thumb/")) return;
-    char *seg = strrchr(url, '/'), *px = seg ? strstr(seg, "px-") : NULL;
-    if (!px) return;
-    char *d = px;
-    while (d > seg + 1 && d[-1] >= '0' && d[-1] <= '9') d--;
-    int w = atoi(d), i = 0;
-    if (d == px || w <= 0) return;
-    while (i < 10 && STEP[i] < w) i++;
-    if (STEP[i] == w) return;
-    char out[URL_MAX];
-    if (snprintf(out, sizeof(out), "%.*s%d%s", (int)(d - url), url, STEP[i], px) < (int)n) snprintf(url, n, "%s", out);
-}
-
 static void drop(conn_t *k) {
     if (k->c) esp_http_client_cleanup(k->c);
     memset(k, 0, sizeof(*k));
 }
 
-// Keeps the connection only if the whole response has been consumed
+// Keeps the connection only if the whole response was consumed and neither side asked to close
 static void release(conn_t *k) {
-    if (!esp_http_client_is_complete_data_received(k->c) || hdr->close) drop(k);
+    if (k->once || hdr->close || !esp_http_client_is_complete_data_received(k->c)) drop(k);
 }
 
 static void drain(conn_t *k, int64_t deadline) {
@@ -257,15 +241,11 @@ static void drain(conn_t *k, int64_t deadline) {
     release(k);
 }
 
-// The kept-alive client for this origin, or a new one in the least recently used slot
+// The kept-alive client if it is for exactly this scheme://host:port, else a new one. The old
+// connection is closed first: nothing is ever reused across hosts.
 static conn_t *acquire(const char *url, const char *origin, int fresh, int *reused) {
-    conn_t *k = &conns[0];
-    *reused = 0;
-    for (int i = 0; i < CONNS; i++) {
-        if (conns[i].c && !strcasecmp(conns[i].origin, origin)) { k = &conns[i]; *reused = 1; break; }
-        if (conns[i].used < k->used) k = &conns[i];
-    }
-    if (*reused && (fresh || esp_http_client_set_url(k->c, url) != ESP_OK)) *reused = 0;
+    conn_t *k = &conn;
+    *reused = k->c && !fresh && !strcasecmp(k->origin, origin) && esp_http_client_set_url(k->c, url) == ESP_OK;
     if (!*reused) {
         drop(k);
         esp_http_client_config_t cfg = {
@@ -283,7 +263,6 @@ static conn_t *acquire(const char *url, const char *origin, int fresh, int *reus
         if (!k->c) return NULL;
         snprintf(k->origin, sizeof(k->origin), "%s", origin);
     }
-    k->used = ++conn_seq;
     return k;
 }
 
@@ -298,7 +277,6 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
     for (int hop = 0; hop < 8; hop++) {
         if (cancel_load) break;
         if (image && esp_timer_get_time() > deadline) { strcpy(r->error, "image timed out"); break; }
-        snap_thumb(r->url, sizeof(r->url));
         const char *sep = strstr(r->url, "://");
         if (!sep) break;
         memset(hdr, 0, sizeof(*hdr));
@@ -342,16 +320,30 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
             }
         }
         if (post_body) esp_http_client_set_header(c, "Content-Type", "application/x-www-form-urlencoded");
+        // Page navigations and the first request to another host do not keep the connection
+        k->once = !image || strcasecmp(origin, last_origin) != 0;
+        snprintf(last_origin, sizeof(last_origin), "%s", origin);
+        if (k->once) esp_http_client_set_header(c, "Connection", "close");
+        else esp_http_client_delete_header(c, "Connection");
         int blen = post_body ? (int)strlen(post_body) : 0;
 
         esp_err_t err = esp_http_client_open(c, blen);
-        int sent = err == ESP_OK && (!blen || esp_http_client_write(c, post_body, blen) == blen) &&
-                   esp_http_client_fetch_headers(c) >= 0;
-        if (!sent) {
+        int64_t head = -1;
+        if (err == ESP_OK && (!blen || esp_http_client_write(c, post_body, blen) == blen))
+            head = esp_http_client_fetch_headers(c);
+        if (head < 0) {
             drop(k);
-            if (reused && !retried) { retried = 1; hop--; continue; }   // the server had closed it
+            int transient = err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_HTTP_EAGAIN || head == -ESP_ERR_HTTP_EAGAIN;
+            // A POST is sent again only if the first attempt never connected
+            if (!retried && !cancel_load && (transient || reused) && (!post_body || err == ESP_ERR_HTTP_CONNECT)) {
+                retried = 1;
+                vTaskDelay(pdMS_TO_TICKS(300));
+                if (image) deadline = esp_timer_get_time() + IMAGE_MS * 1000LL;
+                hop--;
+                continue;
+            }
             if (err != ESP_OK) snprintf(r->error, sizeof(r->error), "connect: %s", esp_err_to_name(err));
-            else strcpy(r->error, "no response");
+            else strcpy(r->error, head == -ESP_ERR_HTTP_EAGAIN ? "timed out" : "no response");
             break;
         }
         r->status = esp_http_client_get_status_code(c);
@@ -390,8 +382,25 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
             if (image && esp_timer_get_time() > deadline) { late = 1; break; }
             size_t want = max - r->len;                         // small reads keep cancel responsive
             int got = esp_http_client_read(c, r->body + r->len, want > 2048 ? 2048 : want);
+            if (got == -ESP_ERR_HTTP_EAGAIN && image) continue;     // weak signal: wait up to the deadline
             if (got <= 0) break;
             r->len += got;
+        }
+        // Half an image cannot be decoded: fetch it once more
+        int64_t total = esp_http_client_get_content_length(c);
+        int short_body = image && !late && !cancel_load && r->len < max &&
+            (total > 0 ? (int64_t)r->len < total
+                       : esp_http_client_is_chunked_response(c) && !esp_http_client_is_complete_data_received(c));
+        if (short_body) {
+            drop(k);
+            free(r->body);
+            r->body = NULL;
+            r->len = 0;
+            if (retried) { strcpy(r->error, "image cut off"); break; }
+            retried = 1;
+            deadline = esp_timer_get_time() + IMAGE_MS * 1000LL;
+            hop--;
+            continue;
         }
         r->body[r->len] = 0;
         char *small = heap_caps_realloc(r->body, r->len + 1, MALLOC_CAP_SPIRAM);

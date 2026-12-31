@@ -12,8 +12,9 @@ enum { C_TEXT, C_PASSWORD, C_HIDDEN, C_CHECKBOX, C_RADIO, C_SUBMIT, C_SELECT, C_
 #define MAX_FORMS 16
 #define MAX_OPTS  48
 
-#define ST_ZOOM 8                     // item style bit: draw at 1.25x
-extern int page_zoom;                 // 1 = lay new pages out at 1.25x
+#define ST_ZOOM 8                     // item style bit: scale is in halves (page text)
+extern int page_zoom;                 // text size of new pages in halves: 1 = 0.5x ... 5 = 2.5x
+extern int page_status;               // HTTP status of the page being built (image search messages)
 // Pseudo hosts for built-in pages; they never reach the network
 #define IMGVIEW_URL "https://image.invalid/"
 #define SAVE_URL    "https://save.invalid/"

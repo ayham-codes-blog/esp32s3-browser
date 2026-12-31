@@ -11,7 +11,6 @@
 #include "html.h"
 
 #define VIEW_W 314                     // the scrollbar takes the right edge
-#define LINE_H 10                      // glyph rows 2..11 of the 6x12 font
 #define PAD 4
 #define DEPTH 40
 #define MAX_RULES 128
@@ -21,7 +20,8 @@
 #define RAW_MAX (1536 * 1024)
 #define SHOTS 12                      // image results per page
 
-int page_zoom;
+int page_zoom = 2;
+int page_status;
 #define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
 typedef struct {
@@ -53,6 +53,10 @@ typedef struct {
     rule_t *rules;
     int nrules;
     int x, y, line_h, line_first, space, images;
+    int z;                           // page_zoom, fixed for this whole layout
+    int glue;                        // a checkbox waits for the image or label after it
+    int lone;                        // the last thing placed was an image or label with no checkbox
+    struct { int x, y, h, first, items; } prev;      // the line flushed last
     extra_t *extra;
     int offline;
 } ctx_t;
@@ -74,6 +78,7 @@ static const char *dup_n(arena_t *a, const char *s, size_t n) {
 }
 
 // ---------- text decoding ----------
+// ASCII, 1 for a non-breaking space, an Arabic code point (U+0600..U+06FF), or 0 for nothing
 static int decode_char(const char **pp, const char *end) {
     const char *s = *pp;
     unsigned cp = (unsigned char)*s;
@@ -111,6 +116,9 @@ static int decode_char(const char **pp, const char *end) {
 map:
     if (cp < 128) return (int)cp;
     if (cp == 0xA0) return 1;                               // non-breaking space
+    if (ar_is(cp)) return (int)cp;
+    if ((cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069) || cp == 0xFEFF)
+        return 0;                                           // joiners and direction marks
     if (cp == 0x2018 || cp == 0x2019) return '\'';
     if (cp == 0x201C || cp == 0x201D || cp == 0xAB || cp == 0xBB) return '"';
     if (cp >= 0x2010 && cp <= 0x2015) return '-';
@@ -119,20 +127,32 @@ map:
     return latin_fold(cp);
 }
 
-static size_t decode_str(const char *s, const char *end, char *out, size_t n) {
+// Plain ASCII (utf8 = 0, for URLs and form data) or with Arabic kept as UTF-8 (utf8 = 1, for titles)
+static size_t decode_str(const char *s, const char *end, char *out, size_t n, int utf8) {
     size_t len = 0;
     while (s < end && len + 1 < n) {
         int c = decode_char(&s, end);
-        out[len++] = c == 1 || c == '\n' || c == '\t' ? ' ' : (char)c;
+        if (!c) continue;
+        if (ar_is((unsigned)c)) {
+            if (!utf8) out[len++] = '?';
+            else if (len + 2 >= n) break;
+            else { out[len++] = (char)(0xC0 | c >> 6); out[len++] = (char)(0x80 | (c & 63)); }
+        } else out[len++] = c == 1 || c == '\n' || c == '\t' ? ' ' : (char)c;
     }
     out[len] = 0;
     return len;
 }
 
-// Value of attribute "name" inside a tag body; returns 0 if absent
-static int attr(const char *s, const char *end, const char *name, char *out, size_t n) {
+// Shaped and ready for lcd_text(): button labels and menu entries
+static void decode_label(const char *s, const char *end, char *out, size_t n) {
+    char u[192];
+    decode_str(s, end, u, sizeof(u), 1);
+    text_visual(u, out, n);
+}
+
+// Where the value of attribute "name" sits inside a tag body; returns 0 if absent
+static int attr_span(const char *s, const char *end, const char *name, const char **from, const char **to) {
     size_t nl = strlen(name);
-    out[0] = 0;
     while (s < end) {
         while (s < end && (isspace((unsigned char)*s) || *s == '/')) s++;
         const char *k = s;
@@ -155,10 +175,18 @@ static int attr(const char *s, const char *end, const char *name, char *out, siz
                 ve = s;
             }
         }
-        if (kl == nl && !strncasecmp(k, name, nl)) { decode_str(v, ve, out, n); return 1; }
+        if (kl == nl && !strncasecmp(k, name, nl)) { *from = v; *to = ve; return 1; }
         if (!kl) s++;
     }
     return 0;
+}
+
+static int attr(const char *s, const char *end, const char *name, char *out, size_t n) {
+    const char *v, *ve;
+    out[0] = 0;
+    if (!attr_span(s, end, name, &v, &ve)) return 0;
+    decode_str(v, ve, out, n, 0);
+    return 1;
 }
 
 // ---------- CSS ----------
@@ -288,10 +316,57 @@ static item_t *add_item(ctx_t *c, int kind) {
     return it;
 }
 
+// Mirrors items a..b inside the horizontal space they take
+static void mirror(item_t *it, int a, int b) {
+    int sum = it[a].x + it[b].x + it[b].w;
+    for (int j = a; j <= b; j++) it[j].x = (int16_t)(sum - it[j].x - it[j].w);
+}
+
+// Puts a finished line into reading order. A line with more Arabic than left-to-right words
+// runs right to left (returns 1 so it starts at the right); otherwise only its Arabic runs do.
+static int order_rtl(ctx_t *c) {
+    item_t *it = c->p->items;
+    int first = c->line_first, n = c->p->nitems, ar = 0, ltr = 0, other = 0;
+    for (int i = first; i < n; i++) {
+        if (it[i].kind != IT_TEXT) other = 1;
+        else if (it[i].style & ST_RTL) ar++;
+        else if (!(it[i].style & ST_NEUTRAL)) ltr++;
+    }
+    if (!ar) return 0;
+    int base = !other && ar > ltr;
+    int join = base ? 0 : ST_RTL;                           // the kind of run that reads against the line
+    if (base) mirror(it, first, n - 1);
+    for (int i = first; i < n; i++) {
+        if (it[i].kind != IT_TEXT || (it[i].style & (ST_RTL | ST_NEUTRAL)) != join) continue;
+        int end = i;
+        for (int j = i + 1; j < n && it[j].kind == IT_TEXT; j++) {
+            int k = it[j].style & (ST_RTL | ST_NEUTRAL);
+            if (k == join) end = j;
+            else if (k != ST_NEUTRAL) break;
+        }
+        // after mirroring the whole line, a left-to-right run sits reversed: end is its left edge
+        if (end > i) {
+            if (base) {
+                int sum = it[end].x + it[i].x + it[i].w;
+                for (int j = i; j <= end; j++) it[j].x = (int16_t)(sum - it[j].x - it[j].w);
+            } else mirror(it, i, end);
+        }
+        i = end;
+    }
+    return base;
+}
+
 static void flush_line(ctx_t *c) {
     if (c->p->nitems > c->line_first) {
+        c->prev.x = c->x;
+        c->prev.y = c->y;
+        c->prev.h = c->line_h;
+        c->prev.first = c->line_first;
+        c->prev.items = c->p->nitems;
         int align = top(c)->align;
+        if (order_rtl(c) && !align) align = 2;
         int shift = align ? (VIEW_W - PAD - c->x) / (align == 1 ? 2 : 1) : 0;
+        if (shift > 0) c->prev.x += shift;
         for (int i = c->line_first; i < c->p->nitems; i++) {
             item_t *it = &c->p->items[i];
             if (it->kind == IT_RECT) continue;
@@ -307,13 +382,21 @@ static void flush_line(ctx_t *c) {
 }
 
 static void gap(ctx_t *c, int g) {
+    c->glue = c->lone = 0;
     if (c->line_h) flush_line(c);
     c->x = top(c)->left;
     if (c->y > PAD) c->y += g;
 }
 
+// Text size in halves: the zoom times the heading size, headings stopping at 3x
+static int half_size(ctx_t *c) {
+    int hs = c->z * top(c)->scale, cap = c->z > 6 ? c->z : 6;
+    return hs > cap ? cap : hs;
+}
+static int line_px(int hs) { return hs == 1 ? 7 : 5 * hs; }     // glyph rows 2..11 of the 6x12 font
+
 static void place(ctx_t *c, item_t *it, int w, int h) {
-    int sp = c->space && c->x > top(c)->left ? (page_zoom ? 7 : 6) * top(c)->scale : 0;
+    int sp = c->space && c->x > top(c)->left ? text_cw(half_size(c)) : 0;
     if (c->x + sp + w > VIEW_W - PAD && c->x > top(c)->left) {
         c->p->nitems--;                                     // move the item past the line break
         item_t copy = *it;
@@ -331,53 +414,70 @@ static void place(ctx_t *c, item_t *it, int w, int h) {
     if (h > c->line_h) c->line_h = h;
 }
 
-static void word(ctx_t *c, const char *s, int n) {
+static int in_tag(ctx_t *c, const char *tag) {
+    for (int i = c->depth; i > 0; i--)
+        if (!strcmp(c->st[i].tag, tag)) return 1;
+    return 0;
+}
+
+// s holds drawable bytes (ASCII or Arabic glyph codes); flags is ST_RTL, ST_NEUTRAL or 0
+static void word(ctx_t *c, const char *s, int n, int flags) {
     style_t *st = top(c);
-    int half = (page_zoom ? 15 : 12) * st->scale;            // twice the character width
+    int hs = half_size(c), cw = text_cw(hs);
+    c->glue = 0;
+    c->lone = in_tag(c, "label");
     while (n > 0) {
-        int fit = 2 * (VIEW_W - PAD - st->left) / half;
+        int fit = (VIEW_W - PAD - st->left) / cw;
         int k = n < fit ? n : (fit > 0 ? fit : 1);
-        const char *copy = dup_n(&c->p->arena, s, (size_t)k);
+        // Arabic is stored in screen order, so a word too long for one line starts from its right end
+        const char *copy = dup_n(&c->p->arena, flags & ST_RTL ? s + n - k : s, (size_t)k);
         item_t *it = add_item(c, IT_TEXT);
         if (!it) return;
         it->text = copy;
         it->len = (uint16_t)strlen(copy);
         it->fg = st->fg;
         it->bg = st->bg;
-        it->style = (uint8_t)(st->style | (page_zoom ? ST_ZOOM : 0));
-        it->scale = st->scale;
-        place(c, it, (k * half + 1) / 2, (page_zoom ? 13 : LINE_H) * st->scale);
-        s += k;
+        it->style = (uint8_t)(st->style | ST_ZOOM | flags);
+        it->scale = (uint8_t)hs;
+        place(c, it, k * cw, line_px(hs));
+        if (!(flags & ST_RTL)) s += k;
         n -= k;
     }
 }
 
+// A word of ASCII and Arabic code points: shape it, then place it
+static void emit(ctx_t *c, const uint16_t *w, int n) {
+    char out[AR_RUN];
+    int flags = 0, len = ar_visual(w, n, out, &flags);
+    if (len) word(c, out, len, flags);
+}
+
 static void text_run(ctx_t *c, const char *s, const char *end) {
-    char w[96];
+    uint16_t w[96];
     int n = 0;
     if (top(c)->hidden) return;
     while (s < end) {
         int ch = decode_char(&s, end);
-        if (ch == '\r') continue;
+        if (!ch || ch == '\r') continue;
         if (top(c)->pre) {
             if (ch == '\n') {
-                if (n) word(c, w, n);
+                if (n) emit(c, w, n);
                 n = 0;
-                if (!c->line_h) c->line_h = page_zoom ? 13 : LINE_H;
+                if (!c->line_h) c->line_h = line_px(half_size(c));
                 flush_line(c);
                 continue;
             }
             if (ch == '\t') ch = ' ';
         } else if (ch == ' ' || ch == '\n' || ch == '\t' || ch == '\f') {
-            if (n) word(c, w, n);
+            if (n) emit(c, w, n);
             n = 0;
             c->space = 1;
             continue;
         }
-        w[n++] = ch == 1 ? ' ' : (char)ch;
-        if (n == (int)sizeof(w)) { word(c, w, n); n = 0; }
+        w[n++] = (uint16_t)(ch == 1 ? ' ' : ch);
+        if (n == (int)(sizeof(w) / sizeof(w[0]))) { emit(c, w, n); n = 0; }
     }
-    if (n) word(c, w, n);
+    if (n) emit(c, w, n);
 }
 
 static int in_list(const char *tag, const char *list) {
@@ -393,9 +493,10 @@ static void pop_to(ctx_t *c, const char *tag) {
     while (c->depth >= i) {
         style_t *s = top(c);
         int block = s->block, g = s->gap;
-        if (block && c->line_h) flush_line(c);
+        if (!strcmp(s->tag, "form") || !strcmp(s->tag, "tr") || !strcmp(s->tag, "table")) c->glue = c->lone = 0;
+        if (block && c->line_h && !c->glue) flush_line(c);
         c->depth--;
-        if (block) { c->x = top(c)->left; c->y += g; c->space = 0; }
+        if (block && !c->glue) { c->x = top(c)->left; c->y += g; c->space = 0; }
     }
 }
 
@@ -424,6 +525,30 @@ static void show_ctrl(ctx_t *c, int w) {
     c->space = 1;
 }
 
+// 1 if an <img> or <label> follows with nothing but whitespace and comments in between
+static int image_next(const char *s, const char *end) {
+    while (s < end) {
+        if (isspace((unsigned char)*s)) s++;
+        else if (end - s >= 4 && !memcmp(s, "<!--", 4)) {
+            for (s += 4; s + 3 <= end && memcmp(s, "-->", 3); s++) {}
+            s += 3;
+        } else break;
+    }
+    return end - s > 6 && (!strncasecmp(s, "<img", 4) || !strncasecmp(s, "<label", 6));
+}
+
+// Keeps a checkbox on the same line as its picture or label
+static void pair_checkbox(ctx_t *c, const char *after, const char *end) {
+    if (image_next(after, end) || !c->lone) { c->glue = 1; c->lone = 0; return; }
+    c->lone = 0;
+    if (!c->line_h && c->prev.items == c->p->nitems && c->p->nitems) {   // reopen the line just ended
+        c->x = c->prev.x;
+        c->y = c->prev.y;
+        c->line_h = c->prev.h;
+        c->line_first = c->p->nitems;                       // what is on it stays where it was put
+    }
+}
+
 static const char *find_close(const char *s, const char *end, const char *tag) {
     size_t n = strlen(tag);
     for (; s + n + 2 <= end; s++)
@@ -449,8 +574,8 @@ static void select_options(ctx_t *c, ctrl_t *k, const char *s, const char *end) 
         while (a < te && isspace((unsigned char)*a)) a++;
         const char *b = te;
         while (b > a && isspace((unsigned char)b[-1])) b--;
-        decode_str(a, b, text, sizeof(text));
-        if (!attr(lt + 7, gt, "value", val, sizeof(val))) snprintf(val, sizeof(val), "%s", text);
+        decode_label(a, b, text, sizeof(text));
+        if (!attr(lt + 7, gt, "value", val, sizeof(val))) decode_str(a, b, val, sizeof(val), 0);
         if (attr(lt + 7, gt, "selected", sel, sizeof(sel))) k->sel = k->nopt;
         k->opt_text[k->nopt] = dup_n(&c->p->arena, text, strlen(text));
         k->opt_val[k->nopt] = dup_n(&c->p->arena, val, strlen(val));
@@ -511,7 +636,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
     }
     if (!strcmp(tag, "title")) {
         const char *e = find_close(after, end, tag);
-        decode_str(after, e, c->p->title, sizeof(c->p->title));
+        decode_str(after, e, c->p->title, sizeof(c->p->title), 1);      // UTF-8: shaped where drawn
         return e;
     }
 
@@ -590,7 +715,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
     st.block = (uint8_t)block;
 
     if (!strcmp(tag, "br")) {
-        if (!st.hidden) { if (!c->line_h) c->line_h = LINE_H; flush_line(c); }
+        if (!st.hidden && !c->glue) { if (!c->line_h) c->line_h = line_px(half_size(c)); flush_line(c); }
         return after;
     }
     if (in_list(tag, VOIDS)) {
@@ -608,12 +733,14 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
         } else if (!strcmp(tag, "img")) {
             int w = 0, h = 0;
             const uint16_t *px = NULL;
-            char alt[48], num[8];
-            attr(a, ae, "alt", alt, sizeof(alt));
+            char num[8];
+            const char *alt = NULL, *alt_end = NULL;
+            attr_span(a, ae, "alt", &alt, &alt_end);
             int tiny = (attr(a, ae, "width", num, sizeof(num)) && atoi(num) <= 2 && atoi(num) >= 0 && isdigit((unsigned char)num[0])) ||
                        (attr(a, ae, "height", num, sizeof(num)) && atoi(num) <= 2 && isdigit((unsigned char)num[0]));
             if (tiny) return after;                             // tracking pixel
             int room = VIEW_W - PAD - st.left;
+            if (c->glue) room -= 16;                            // leave space for its checkbox
             if (room > IMG_MAX_W) room = IMG_MAX_W;
             if (attr(a, ae, "data-w", num, sizeof(num)) && atoi(num) > 0 && atoi(num) < room) room = atoi(num);
             if (c->img && c->images < SHOTS) {
@@ -628,11 +755,12 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             if (px && w <= 2 && h <= 2) return after;
             if (px) {
                 item_t *it = add_item(c, IT_IMG);
-                if (it) { it->pix = px; place(c, it, w, h); }
-            } else if (alt[0]) {
-                word(c, "[", 1);
-                word(c, alt, (int)strlen(alt));
-                word(c, "]", 1);
+                if (it) { it->pix = px; place(c, it, w, h); c->glue = 0; c->lone = 1; }
+            } else if (alt != alt_end) {
+                word(c, "[", 1, ST_NEUTRAL);
+                text_run(c, alt, alt_end);
+                word(c, "]", 1, ST_NEUTRAL);
+                c->lone = 1;
             }
         } else if (!strcmp(tag, "input")) {
             char type[16], name[64], val[VALUE_MAX], tmp[8];
@@ -647,8 +775,12 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             ctrl_t *k = new_ctrl(c, t, name, val);
             if (!k) return after;
             k->checked = (uint8_t)attr(a, ae, "checked", tmp, sizeof(tmp));
+            if (t == C_CHECKBOX) pair_checkbox(c, after, end);
             if (t == C_SUBMIT) {
-                const char *label = val[0] ? val : "Submit";
+                char shown[64] = "Submit";
+                const char *v0, *v1;
+                if (val[0] && attr_span(a, ae, "value", &v0, &v1)) decode_label(v0, v1, shown, sizeof(shown));
+                const char *label = shown;
                 k->label = dup_n(&c->p->arena, label, strlen(label));
                 int w = (int)strlen(label) * 6 + 10;
                 show_ctrl(c, w > 200 ? 200 : w);
@@ -679,7 +811,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             ctrl_t *k = new_ctrl(c, C_SELECT, name, "");
             if (k) { select_options(c, k, after, e); show_ctrl(c, 120); }
         } else if (is_area) {
-            decode_str(after, e, text, sizeof(text));
+            decode_str(after, e, text, sizeof(text), 0);
             if (new_ctrl(c, C_TEXTAREA, name, text)) show_ctrl(c, 220);
         } else {
             size_t n = 0;
@@ -691,7 +823,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
                     text[n++] = isspace((unsigned char)*q) ? ' ' : *q;
             }
             char label[40], val[96];
-            decode_str(text, text + n, label, sizeof(label));
+            decode_label(text, text + n, label, sizeof(label));
             attr(a, ae, "value", val, sizeof(val));
             ctrl_t *k = new_ctrl(c, C_SUBMIT, name, val);
             if (k) {
@@ -704,15 +836,15 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
 
     if (c->depth + 1 >= DEPTH) { c->overflow++; return after; }
     if (block && !st.hidden) {
-        if (c->line_h) flush_line(c);
-        if (c->y > PAD) c->y += vgap;
+        if (c->line_h && !c->glue) flush_line(c);
+        if (c->y > PAD && !c->glue) c->y += vgap;
         st.gap = (int16_t)vgap;
     } else if (st.hidden) {
         st.block = 0;
     }
     st.left = (int16_t)(st.left + indent > 160 ? 160 : st.left + indent);
     c->st[++c->depth] = st;
-    if (block && !st.hidden) c->x = st.left;
+    if (block && !st.hidden && !c->glue) c->x = st.left;
 
     if (!strcmp(tag, "li") && !st.hidden) {
         char mark[12] = "*";
@@ -720,11 +852,11 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             for (int i = c->depth - 1; i > 0; i--)
                 if (!strcmp(c->st[i].tag, "ol")) { snprintf(mark, sizeof(mark), "%d.", ++c->st[i].list_n); break; }
         }
-        word(c, mark, (int)strlen(mark));
+        word(c, mark, (int)strlen(mark), ST_NEUTRAL);
         c->space = 1;
     } else if ((!strcmp(tag, "td") || !strcmp(tag, "th")) && !st.hidden && c->line_h) {
         c->space = 1;
-        word(c, "|", 1);
+        word(c, "|", 1, ST_NEUTRAL);
         c->space = 1;
     }
     return after;
@@ -803,6 +935,8 @@ static void js_str(const char *s, const char *e, char *out, size_t n) {
     out[len] = 0;
 }
 
+static int undecodable(const char *url);
+
 static int searx_json(const char *s, const char *e, shot_t *sh) {
     const char *a = js_get(js_ws(s, e), e, "results");
     int n = 0;
@@ -821,18 +955,22 @@ static int searx_json(const char *s, const char *e, shot_t *sh) {
 
 static int shot_cmp(const void *a, const void *b) { return ((const shot_t *)a)->order - ((const shot_t *)b)->order; }
 
-static int commons_json(const char *s, const char *e, shot_t *sh) {
+// *matches counts every result the API returned, whether or not it can be shown
+static int commons_json(const char *s, const char *e, shot_t *sh, int *matches) {
     const char *pages = js_get(js_get(js_ws(s, e), e, "query"), e, "pages");
     int n = 0;
     if (!pages || *pages != '{') return 0;
     for (const char *k = js_ws(pages + 1, e); k < e && *k == '"' && n < SHOTS;) {
         const char *v = js_ws(js_skip(k, e), e), *info = js_get(v, e, "imageinfo");
         k = js_ws(js_skip(v, e), e);
+        (*matches)++;
         if (!info || *info != '[') continue;
         info = js_ws(info + 1, e);
         shot_t *x = &sh[n];
         js_str(js_get(info, e, "thumburl"), e, x->img, sizeof(x->img));
-        if (!x->img[0]) js_str(js_get(info, e, "url"), e, x->img, sizeof(x->img));
+        js_str(js_get(info, e, "url"), e, x->thumb, sizeof(x->thumb));           // the original
+        if (!x->img[0] || (undecodable(x->img) && !undecodable(x->thumb))) snprintf(x->img, sizeof(x->img), "%s", x->thumb);
+        if (undecodable(x->img)) continue;                                        // nothing we can draw
         js_str(js_get(info, e, "descriptionurl"), e, x->src, sizeof(x->src));
         js_str(js_get(v, e, "title"), e, x->title, sizeof(x->title));
         const char *idx = js_get(v, e, "index");
@@ -962,12 +1100,19 @@ static char *image_page(const char *body, size_t len, const char *base, size_t *
     } else {
         const char *e = body + len, *first = js_ws(body, e);
         int json = first < e && *first == '{';
-        int n = json ? (commons ? commons_json(body, e, sh) : searx_json(body, e, sh))
+        int matches = 0;
+        int n = json ? (commons ? commons_json(body, e, sh, &matches) : searx_json(body, e, sh))
                      : commons ? 0 : html_shots(body, e, base, sh);
         put(&o, "<title>Images</title>");
         if (searx && !json && n) put(&o, "<p>JSON is off here: showing the HTML results.</p>");
         if (!n) {
-            put(&o, "<p>No images.</p>");
+            char line[160], why[96] = "";
+            if (commons && json) js_str(js_get(js_get(js_ws(body, e), e, "error"), e, "info"), e, why, sizeof(why));
+            if (commons && !json) snprintf(line, sizeof(line), "<p><b>HTTP %d</b>: the reply is not JSON (%u bytes).</p>",
+                                           page_status, (unsigned)len);
+            else snprintf(line, sizeof(line), "<p><b>HTTP %d</b>, %d matches, none that can be shown.</p>", page_status, matches);
+            put(&o, line);
+            if (why[0]) { put(&o, "<p>API error: "); put_esc(&o, why, 0); put(&o, "</p>"); }
             if (searx) put(&o, "<p>This SearXNG instance may be rate-limiting, blocking bots or have JSON disabled. "
                               "Change it in Settings (gear) &gt; SearXNG, or pick another image engine.</p>");
             else put(&o, "<p>Try other words or another image engine.</p>");
@@ -990,6 +1135,78 @@ static char *image_page(const char *body, size_t len, const char *base, size_t *
     free(link);
     *out_len = o.n;
     return o.p;
+}
+
+static void parse(ctx_t *c, const char *s, const char *end, int is_plain) {
+    while (s < end && c->p->nitems < MAX_ITEMS - 1) {
+        if (is_plain) { text_run(c, s, end); break; }
+        const char *lt = memchr(s, '<', (size_t)(end - s));
+        if (!lt) lt = end;
+        if (lt > s) text_run(c, s, lt);
+        if (lt + 1 >= end) break;
+        s = lt + 1;
+        if (end - s >= 3 && !memcmp(s, "!--", 3)) {
+            const char *q = s + 3;
+            while (q + 3 <= end && memcmp(q, "-->", 3)) q++;
+            s = q + 3 <= end ? q + 3 : end;
+            continue;
+        }
+        int closing = *s == '/';
+        if (closing) s++;
+        if (s >= end) break;
+        if (!isalpha((unsigned char)*s) && *s != '!' && *s != '?') { text_run(c, lt, s); continue; }
+        char tag[12];
+        int n = 0;
+        while (s < end && (isalnum((unsigned char)*s) || *s == '!' || *s == '?' || *s == '-')) {
+            if (n < 11) tag[n++] = (char)tolower((unsigned char)*s);
+            s++;
+        }
+        tag[n] = 0;
+        const char *a = s;
+        char quote = 0;
+        while (s < end && (quote || *s != '>')) {
+            if (quote) { if (*s == quote) quote = 0; }
+            else if ((*s == '"' || *s == '\'') && s > a && s[-1] == '=') quote = *s;
+            s++;
+        }
+        const char *ae = s;
+        if (s < end) s++;
+        if (closing) {
+            if (c->overflow) c->overflow--;
+            else pop_to(c, tag);
+        } else {
+            s = start_tag(c, tag, a, ae, s, end);
+        }
+    }
+}
+
+// ---------- DuckDuckGo's bot check ----------
+static int contains(const char *s, size_t len, const char *what) {
+    size_t n = strlen(what);
+    for (const char *e = s + len; s + n <= e; s++)
+        if (!memcmp(s, what, n)) return 1;
+    return 0;
+}
+
+// The duck puzzle cannot be passed from here, so say why and offer other search engines
+static int ddg_note(const char *html, size_t len, const char *base, char *out, size_t n) {
+    const char *sep = strstr(base, "://");
+    if (!sep) return 0;
+    size_t hl = strcspn(sep + 3, "/?#");
+    if (hl < 14 || strncasecmp(sep + 3 + hl - 14, "duckduckgo.com", 14)) return 0;
+    if (contains(html, len, "result-link")) return 0;      // ordinary results
+    if (!contains(html, len, "anomaly-modal") && !contains(html, len, "anomaly.js") &&
+        !contains(html, len, "error-lite") && !contains(html, len, "challenge-form")) return 0;
+    char q[96], enc[300];
+    query_value(base, 'q', q, sizeof(q));
+    url_encode(q, enc, sizeof(enc));
+    snprintf(out, n, "<p><b>DuckDuckGo's bot check</b> runs on its server and blocks non-browser clients like this "
+                     "one, so solving it here just loops. Try instead:</p><p>"
+                     "<a href='http://frogfind.com/%s%s'>FrogFind</a> | "
+                     "<a href='https://search.marginalia.nu/%s%s'>Marginalia</a> | "
+                     "<a href='https://wiby.me/%s%s'>Wiby</a></p><hr>",
+             enc[0] ? "?q=" : "", enc, enc[0] ? "search?query=" : "", enc, enc[0] ? "?q=" : "", enc);
+    return 1;
 }
 
 void page_build(page_t *p, const char *html, size_t len, const char *base, int is_plain, image_cb_t img) {
@@ -1029,53 +1246,16 @@ void page_build(page_t *p, const char *html, size_t len, const char *base, int i
         p->raw_plain = (uint8_t)(is_plain != 0);
     }
     c.p = p;
+    c.z = page_zoom < 1 ? 1 : page_zoom > 5 ? 5 : page_zoom;
     c.base = base;
     c.img = img;
     c.y = PAD;
     c.st[0] = (style_t){ .fg = 0, .bg = -1, .scale = 1, .link = -1, .left = PAD, .pre = (uint8_t)is_plain };
     c.x = PAD;
 
-    const char *s = html, *end = html + len;
-    while (s < end && p->nitems < MAX_ITEMS - 1) {
-        if (is_plain) { text_run(&c, s, end); break; }
-        const char *lt = memchr(s, '<', (size_t)(end - s));
-        if (!lt) lt = end;
-        if (lt > s) text_run(&c, s, lt);
-        if (lt + 1 >= end) break;
-        s = lt + 1;
-        if (end - s >= 3 && !memcmp(s, "!--", 3)) {
-            const char *q = s + 3;
-            while (q + 3 <= end && memcmp(q, "-->", 3)) q++;
-            s = q + 3 <= end ? q + 3 : end;
-            continue;
-        }
-        int closing = *s == '/';
-        if (closing) s++;
-        if (s >= end) break;
-        if (!isalpha((unsigned char)*s) && *s != '!' && *s != '?') { text_run(&c, lt, s); continue; }
-        char tag[12];
-        int n = 0;
-        while (s < end && (isalnum((unsigned char)*s) || *s == '!' || *s == '?' || *s == '-')) {
-            if (n < 11) tag[n++] = (char)tolower((unsigned char)*s);
-            s++;
-        }
-        tag[n] = 0;
-        const char *a = s;
-        char quote = 0;
-        while (s < end && (quote || *s != '>')) {
-            if (quote) { if (*s == quote) quote = 0; }
-            else if ((*s == '"' || *s == '\'') && s > a && s[-1] == '=') quote = *s;
-            s++;
-        }
-        const char *ae = s;
-        if (s < end) s++;
-        if (closing) {
-            if (c.overflow) c.overflow--;
-            else pop_to(&c, tag);
-        } else {
-            s = start_tag(&c, tag, a, ae, s, end);
-        }
-    }
+    char note[1400];
+    if (ddg_note(html, len, base, note, sizeof(note))) parse(&c, note, note + strlen(note), 0);
+    parse(&c, html, html + len, is_plain);
     if (c.line_h) flush_line(&c);
     p->height = c.y + PAD;
     free(made);

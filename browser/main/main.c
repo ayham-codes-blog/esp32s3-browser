@@ -15,6 +15,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "board.h"
+#include "font.h"
 #include "html.h"
 #include "image.h"
 #include "lcd.h"
@@ -322,12 +323,14 @@ static int unnamed_ssid(const char *s) {
     return 1;
 }
 
-// Name for the 6x8 LCD font, which only has ASCII
+// Name as the LCD font can draw it: ASCII and Arabic. Only the UI task calls this.
 static const char *ssid_label(const char *s) {
+    static char shown[34];
     if (unnamed_ssid(s)) return "[Hidden Network]";
-    for (const char *p = s; *p; p++) {
+    text_visual(s, shown, sizeof(shown));
+    for (const char *p = shown; *p; p++) {
         unsigned char c = (unsigned char)*p;
-        if (c > ' ' && c < 0x7F && c != '?') return s;
+        if (c > ' ' && c != 0x7F && c != '?') return shown;
     }
     return "[Non-ASCII name]";                          // still selectable and connectable
 }
@@ -959,12 +962,12 @@ static const char *const ENGINE_NAME[ENGINE_COUNT] = { "DuckDuckGo Lite", "Googl
                                                       "SearXNG Images", "Commons Images", "Mojeek Images" };
 static const char *const ENGINE_URL[ENGINE_COUNT] = {
     "https://lite.duckduckgo.com/lite/?q=%s",
-    "https://www.google.com/search?q=%s&gbv=1",
+    "https://www.google.com/search?q=%s&gbv=1&hl=en&ie=UTF-8&oe=UTF-8",
     "https://en.wikipedia.org/w/index.php?search=%s",
     "http://frogfind.com/?q=%s",
     NULL,                                       // SearXNG: built from settings.searx
     "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=%s"
-        "&gsrlimit=12&prop=imageinfo&iiprop=url%%7Cmime%%7Csize&iiurlwidth=308&format=json",
+        "&gsrlimit=12&prop=imageinfo&iiprop=url%%7Cmime%%7Csize&iiurlwidth=330&format=json",
     "https://www.mojeek.com/search?q=%s&fmt=images&safe=0",
 };
 
@@ -1059,7 +1062,8 @@ static void draw_view(void) {
             uint16_t fg = text_fg(it->fg);
             if (it->link >= 0) fg = lit ? t->focus : t->link;
             if (lit && it->link >= 0) lcd_fill(it->x, y, it->w, it->h, t->card);
-            lcd_text(it->x, y - (it->style & ST_ZOOM ? 5 * it->scale / 2 : 2 * it->scale), it->text, it->len, fg, it->scale, it->style);   // tight lines
+            int up = it->style & ST_ZOOM ? (it->scale > 1 ? it->scale : 0) : 2 * it->scale;         // tight lines
+            lcd_text(it->x, y - up, it->text, it->len, fg, it->scale, it->style);
         }
     }
     if (hover >= 0 && hover < p->nitems && p->items[hover].link >= 0) {       // link preview strip
@@ -1085,7 +1089,9 @@ static void draw_tabs(void) {
         char num[2] = { (char)('1' + i), 0 };
         lcd_text(x + 4, 1, num, 1, i == active || pend[i].on ? t->focus : t->text, 1, ST_BOLD);
         const char *title = pend[i].on ? "Loading" : tabs[i].page.title[0] ? tabs[i].page.title : "New tab";
-        lcd_text(x + 13, 1, title, 8, t->text, 1, 0);
+        char shown[64];
+        text_visual(title, shown, sizeof(shown));
+        lcd_text(x + 13, 1, shown, 8, t->text, 1, 0);
         lcd_text(x + 64, 1, "x", 1, t->text, 1, 0);
     }
     lcd_text(304, 1, "+", 1, t->text, 1, ST_BOLD);
@@ -1144,7 +1150,8 @@ static void draw_bar(void) {
 }
 
 // Settings popover
-enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
+enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
+static const char *const ZOOM_NAME[ZOOM_STEPS] = { "0.5x", "1.0x", "1.5x", "2.0x", "2.5x" };
 #define POP_X 116
 #define POP_W 202
 #define ROW_H 15
@@ -1159,14 +1166,15 @@ static void draw_popover(void) {
     snprintf(rows[P_BRIGHT], 34, "Brightness  [-] %3d%% [+]", settings.brightness);
     snprintf(rows[P_THEME], 34, "Theme: %s", settings.dark ? "Dark" : "Light");
     snprintf(rows[P_SEARCH], 34, "Search: %s", ENGINE_NAME[settings.engine]);
-    snprintf(rows[P_ZOOM], 34, "Text zoom: %s", settings.zoom ? "1.25x" : "1x");
+    snprintf(rows[P_ZOOM], 34, "Text zoom: %s  (Ctrl -/=)", ZOOM_NAME[settings.zoom]);
     wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", (char *)ap.ssid, ap.rssi);
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", ssid_label((char *)ap.ssid), ap.rssi);
     else snprintf(rows[P_WIFI], 34, "Wi-Fi: not connected");
     snprintf(rows[P_NEXT], 34, "Next Wi-Fi");
     snprintf(rows[P_SAVE], 34, "Save page offline");
     const char *host = strstr(settings.searx, "://");
     snprintf(rows[P_SEARX], 34, "SearXNG: %.22s", host ? host + 3 : settings.searx);
+    snprintf(rows[P_MARKS], 34, "Reset default bookmarks");
     snprintf(rows[P_OFF], 34, "Screen off (F9)");
     snprintf(rows[P_SETUP], 34, "Wi-Fi Setup (F2)");
     snprintf(rows[P_EXIT], 34, "Exit to Boot Menu (F12)");
@@ -1296,7 +1304,7 @@ static int build_internal(page_t *p, const char *url) {
         for (int i = 0; i < bookmark_count(); i++) add_links(&t, bookmark_get(i));
         add(&t, "</ul><hr><p>Ctrl+T/W/Tab tabs, Ctrl+L address, F5 reload, Esc stop, Alt+Left/Right<br>"
                 "Ctrl+D bookmark, Ctrl+H history, Ctrl+C/V copy and paste, F2 Wi-Fi, Ctrl+Up/Down brightness, "
-                "F9 screen off, F12 menu</p>");
+                "F9 screen off, F12 menu, Ctrl+-/= text size</p>");
     }
     int ok = page_make(p, t.p, t.n, "https://about.invalid/", 0, NULL);
     free(t.p);
@@ -1700,18 +1708,33 @@ static void cycle_engine(int dir) {
     dirty |= D_BAR | D_VIEW;
 }
 
+// Lays the page out again at the new size; a form result or a save is not repeated
+static void set_zoom(int step) {
+    step = step < 0 ? 0 : step >= ZOOM_STEPS ? ZOOM_STEPS - 1 : step;
+    if (step != settings.zoom) {
+        settings.zoom = step;
+        page_zoom = step + 1;
+        storage_save_settings();
+        if ((!pend[active].on || pend[active].nav == NAV_RELOAD) && strncmp(TAB.url, SAVE_URL, strlen(SAVE_URL))) reload();
+    }
+    if (popover) dirty |= D_VIEW;
+    else { snprintf(status, sizeof(status), "Text zoom %s", ZOOM_NAME[step]); dirty |= D_BAR; }
+}
+
+static void reset_bookmarks(void) {
+    show_popover(0);
+    int saved = bookmark_reset();
+    if (!strcmp(TAB.url, "about:home")) reload();
+    snprintf(status, sizeof(status), "%s", saved ? "Bookmarks reset (old: .bak)" : "Reset in RAM (no SD)");
+    dirty |= D_BAR;
+}
+
 static void pop_action(int row, int dir) {
     switch (row) {
         case P_BRIGHT: set_brightness(dir * 10); return;
         case P_THEME: settings.dark = !settings.dark; dirty = D_ALL; break;
         case P_SEARCH: cycle_engine(dir); return;
-        case P_ZOOM:
-            settings.zoom = !settings.zoom;
-            page_zoom = settings.zoom;
-            storage_save_settings();
-            // lay the page out again; a form result or a save is not repeated
-            if (strncmp(TAB.url, SAVE_URL, strlen(SAVE_URL))) reload();
-            return;
+        case P_ZOOM: set_zoom((settings.zoom + (dir < 0 ? ZOOM_STEPS - 1 : 1)) % ZOOM_STEPS); return;   // cycles
         case P_NEXT: show_popover(0); next_wifi(); return;
         case P_SAVE: show_popover(0); save_offline(); return;
         case P_SEARX:
@@ -1722,6 +1745,7 @@ static void pop_action(int row, int dir) {
             bar_c = strlen(bar);
             set_keyboard(1);
             return;
+        case P_MARKS: reset_bookmarks(); return;
         case P_OFF: show_popover(0); lcd_blank(1); return;
         case P_SETUP: show_popover(0); wifi_menu(); return;
         case P_EXIT: exit_to_menu(); return;
@@ -1771,6 +1795,8 @@ static void on_key(const ps2_event_t *e) {
     if (e->hid == 0x45) exit_to_menu();                                   // F12
     if (e->hid == 0x42) { lcd_blank(1); return; }                         // F9
     if (ctrl && (e->hid == 0x52 || e->hid == 0x51)) { set_brightness(e->hid == 0x52 ? 10 : -10); return; }
+    if (ctrl && (e->hid == 0x2D || e->hid == 0x56)) { set_zoom(settings.zoom - 1); return; }      // Ctrl+-
+    if (ctrl && (e->hid == 0x2E || e->hid == 0x57)) { set_zoom(settings.zoom + 1); return; }      // Ctrl+=
     if (ctrl && e->hid == 0x17) { show_popover(0); new_tab(); return; }   // Ctrl+T
     if (ctrl && e->hid == 0x1A) { show_popover(0); close_tab(active); return; }   // Ctrl+W
     if (ctrl && e->hid == 0x2B) { show_popover(0); cycle_tab(back_tab ? -1 : 1); return; }
@@ -2020,7 +2046,7 @@ static void browser_task(void *arg) {
     }
     step(1);
     storage_init();                                  // a missing card just returns
-    page_zoom = settings.zoom;
+    page_zoom = settings.zoom + 1;
     lcd_brightness_step(settings.brightness - lcd_brightness_step(0));
     vTaskDelay(pdMS_TO_TICKS(400));                  // devices need time after power-on
     step(2);
