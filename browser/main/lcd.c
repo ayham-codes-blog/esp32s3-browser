@@ -1,6 +1,7 @@
 // browser/main/lcd.c
 #include <string.h>
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -17,6 +18,31 @@ static spi_device_handle_t spi;
 static uint16_t *fb, *line;
 static int clip0 = 0, clip1 = LCD_H;
 static int cur_x = -1, cur_y = -1;           // pointer position on the panel
+static int level = 100, blank, lit;          // backlight percent, user blank, panel ready
+
+static void backlight(void) {
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, lit && !blank ? level * 1023 / 100 : 0);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+static void backlight_init(void) {
+    const ledc_timer_config_t timer = { .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                                        .timer_num = LEDC_TIMER_0, .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK };
+    ledc_timer_config(&timer);
+    const ledc_channel_config_t ch = { .gpio_num = PIN_LCD_BL, .speed_mode = LEDC_LOW_SPEED_MODE,
+                                       .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0 };
+    ledc_channel_config(&ch);
+}
+
+int lcd_brightness_step(int percent) {
+    level += percent;
+    level = level < 10 ? 10 : level > 100 ? 100 : level;
+    backlight();
+    return level;
+}
+
+void lcd_blank(int on) { blank = on; backlight(); }
+int lcd_blanked(void) { return blank; }
 
 static void tx(int dc, const void *d, int n) {
     spi_transaction_t t = { .length = (size_t)n * 8, .tx_buffer = d };
@@ -32,10 +58,10 @@ static void cmd(uint8_t c, const uint8_t *d, int n) {
 }
 
 void lcd_init(void) {
-    gpio_config_t io = { .pin_bit_mask = (1ULL << PIN_LCD_DC) | (1ULL << PIN_LCD_RST) | (1ULL << PIN_LCD_BL),
+    gpio_config_t io = { .pin_bit_mask = (1ULL << PIN_LCD_DC) | (1ULL << PIN_LCD_RST),
                          .mode = GPIO_MODE_OUTPUT };
     gpio_config(&io);
-    gpio_set_level(PIN_LCD_BL, 0);
+    backlight_init();
     spi_bus_config_t bus = { .mosi_io_num = PIN_LCD_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_LCD_SCK,
                              .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = LCD_W * LINES * 2 };
     spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
@@ -62,13 +88,15 @@ void lcd_wake(void) {
 }
 
 void lcd_recover(void) {
-    gpio_set_level(PIN_LCD_BL, 0);
+    lit = 0;
+    backlight();
     gpio_set_level(PIN_LCD_RST, 0); vTaskDelay(pdMS_TO_TICKS(20) + 1);
     gpio_set_level(PIN_LCD_RST, 1); vTaskDelay(pdMS_TO_TICKS(120) + 1);
     cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(120) + 1);    // sleep out
     lcd_wake();                                                 // format, orientation, display on
     lcd_present(cur_x, cur_y);                                  // framebuffer survives the reset
-    gpio_set_level(PIN_LCD_BL, 1);
+    lit = 1;
+    backlight();
 }
 
 void lcd_clip(int y0, int y1) { clip0 = y0 < 0 ? 0 : y0; clip1 = y1 > LCD_H ? LCD_H : y1; }

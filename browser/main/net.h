@@ -1,5 +1,6 @@
 // browser/main/net.h
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "url.h"
@@ -12,6 +13,8 @@ typedef struct {
     char type[64];
     char error[48];
 } net_resp_t;
+
+extern volatile bool cancel_load;   // set to abort net_fetch() at its next step
 
 void net_init(void);
 int  net_scan(char ssid[][33], int max);

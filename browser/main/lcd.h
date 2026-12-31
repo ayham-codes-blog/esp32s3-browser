@@ -9,6 +9,9 @@
 void lcd_init(void);
 void lcd_wake(void);        // no flicker: restores a panel that reset itself (white screen)
 void lcd_recover(void);     // full panel reset + repaint; dark for about 0.5 s
+int lcd_brightness_step(int percent);      // +/-, clamped to 10..100 %; returns the new level
+void lcd_blank(int on);                    // backlight off / on; the picture is kept
+int lcd_blanked(void);
 void lcd_clip(int y0, int y1);
 void lcd_fill(int x, int y, int w, int h, uint16_t c);
 void lcd_frame(int x, int y, int w, int h, uint16_t c);

@@ -1,6 +1,6 @@
 # browser/main/CMakeLists.txt
 idf_component_register(
-    SRCS "main.c" "lcd.c" "net.c" "html.c" "url.c" "image.c"
+    SRCS "main.c" "lcd.c" "net.c" "html.c" "url.c" "image.c" "storage.c" "loader.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         esp_wifi
@@ -17,5 +17,8 @@ idf_component_register(
         app_update
         esp_partition
         spi_flash
+        fatfs
+        sdmmc
+        vfs
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation -Wno-stringop-truncation)

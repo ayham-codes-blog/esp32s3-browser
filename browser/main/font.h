@@ -3,6 +3,18 @@
 #include <stdint.h>
 #define FONT_W 6
 #define FONT_H 12
+
+// ASCII stand-in for accented Latin letters and a few symbols; '?' if there is none
+static inline char latin_fold(unsigned cp) {
+    static const char T[] =
+        "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy"     // U+00C0..U+00FF
+        "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkk"            // U+0100..U+0138
+        "LlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";  // ..U+017F
+    _Static_assert(sizeof(T) == 64 + 128 + 1, "fold table length");
+    if (cp >= 0xC0 && cp <= 0x17F) return T[cp - 0xC0];
+    return cp == 0xA3 ? 'L' : cp == 0x20AC ? 'E' : cp == 0xB0 ? 'o' : cp == 0x2212 ? '-' : '?';
+}
+
 static const uint8_t FONT6X12[95][12] = {
 {0,0,0,0,0,0,0,0,0,0,0,0},
 {0,0,0,4,4,4,4,4,0,4,0,0},

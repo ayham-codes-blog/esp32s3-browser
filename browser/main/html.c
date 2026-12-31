@@ -6,11 +6,15 @@
 #include <strings.h>
 #include "page.h"
 #include "url.h"
+#include "font.h"
+#include "html.h"
 
 #define VIEW_W 320
 #define PAD 4
 #define DEPTH 40
 #define MAX_RULES 128
+#define MAX_ANCHORS 128
+#define IMG_MAX_W 308
 #define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 
 typedef struct {
@@ -20,6 +24,9 @@ typedef struct {
 } decl_t;
 
 typedef struct { char tag[12], cls[24], id[24]; decl_t d; } rule_t;
+
+typedef struct { char id[40]; int y; } anchor_t;
+typedef struct { const char *refresh; int n; anchor_t a[MAX_ANCHORS]; } extra_t;   // first block of the arena
 
 typedef struct {
     char tag[12];
@@ -39,6 +46,7 @@ typedef struct {
     rule_t *rules;
     int nrules;
     int x, y, line_h, line_first, space, images;
+    extra_t *extra;
 } ctx_t;
 
 void *arena_alloc(arena_t *a, size_t n) {
@@ -75,6 +83,13 @@ static int decode_char(const char **pp, const char *end) {
             size_t n = strlen(E[i].n);
             if ((size_t)(end - s - 1) >= n && !memcmp(s + 1, E[i].n, n)) { *pp = s + 1 + n; cp = E[i].c; goto map; }
         }
+        if (s + 1 < end && isalpha((unsigned char)s[1])) {      // &eacute; &Uuml; &ccedil; ...
+            static const char *const ACC[] = { "acute;", "grave;", "circ;", "uml;", "tilde;", "cedil;", "ring;" };
+            for (size_t i = 0; i < sizeof(ACC) / sizeof(ACC[0]); i++) {
+                size_t n = strlen(ACC[i]);
+                if ((size_t)(end - s - 2) >= n && !memcmp(s + 2, ACC[i], n)) { *pp = s + 2 + n; return (unsigned char)s[1]; }
+            }
+        }
         *pp = s + 1;
         return '&';
     }
@@ -93,7 +108,7 @@ map:
     if (cp >= 0x2010 && cp <= 0x2015) return '-';
     if (cp == 0x2022 || cp == 0xB7) return '*';
     if (cp == 0x2026) return '.';
-    return '?';
+    return latin_fold(cp);
 }
 
 static size_t decode_str(const char *s, const char *end, char *out, size_t n) {
@@ -435,6 +450,29 @@ static void select_options(ctx_t *c, ctrl_t *k, const char *s, const char *end) 
     }
 }
 
+// ---------- anchors and meta refresh ----------
+static void add_anchor(ctx_t *c, const char *id) {
+    extra_t *x = c->extra;
+    if (!id[0] || x->n >= MAX_ANCHORS) return;
+    snprintf(x->a[x->n].id, sizeof(x->a[0].id), "%s", id);
+    x->a[x->n++].y = c->y + c->line_h;
+}
+
+static void meta_refresh(ctx_t *c, const char *a, const char *ae) {
+    char eq[16], v[URL_MAX], url[URL_MAX];
+    if (!attr(a, ae, "http-equiv", eq, sizeof(eq)) || strcasecmp(eq, "refresh")) return;
+    if (!attr(a, ae, "content", v, sizeof(v)) || atoi(v) > 5) return;     // long delays are page reloads
+    const char *s = v;
+    while (*s && strncasecmp(s, "url=", 4)) s++;
+    if (!*s) return;
+    s += 4;
+    if (*s == '\'' || *s == '"') s++;
+    char target[URL_MAX];
+    snprintf(target, sizeof(target), "%s", s);
+    target[strcspn(target, "'\"")] = 0;
+    if (url_resolve(c->base, target, url, sizeof(url))) c->extra->refresh = dup_n(&c->p->arena, url, strlen(url));
+}
+
 // ---------- tags ----------
 static const char BLOCKS[] = " p div h1 h2 h3 h4 h5 h6 ul ol li blockquote pre table tr form section article "
                              "nav header footer main aside center figure dl dt dd fieldset body ";
@@ -444,6 +482,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
                              const char *after, const char *end) {
     char v[URL_MAX], url[URL_MAX];
 
+    if (!strcmp(tag, "meta")) { meta_refresh(c, a, ae); return after; }
     if (!strcmp(tag, "script") || !strcmp(tag, "template") || !strcmp(tag, "svg") || !strcmp(tag, "iframe"))
         return find_close(after, end, tag);
     if (!strcmp(tag, "style")) {
@@ -483,7 +522,14 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
     else if (!strcmp(tag, "th")) st.style |= 1;
     else if (!strcmp(tag, "center")) st.align = 1;
     else if (!strcmp(tag, "a") && attr(a, ae, "href", v, sizeof(v))) {
-        if (c->p->nlinks < MAX_LINKS && url_resolve(c->base, v, url, sizeof(url))) {
+        const char *frag = strchr(v, '#');
+        int ok = 0;
+        if (v[0] == '#') { snprintf(url, sizeof(url), "%s", v); ok = v[1] != 0; }       // jump within this page
+        else if (url_resolve(c->base, v, url, sizeof(url))) {
+            ok = 1;
+            if (frag && strlen(url) + strlen(frag) < sizeof(url)) strcat(url, frag);
+        }
+        if (c->p->nlinks < MAX_LINKS && ok) {
             st.link = (int16_t)c->p->nlinks;
             c->p->links[c->p->nlinks++] = dup_n(&c->p->arena, url, strlen(url));
             st.fg = RGB(0, 60, 200);
@@ -495,6 +541,8 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
     char cls[96], id[32];
     attr(a, ae, "class", cls, sizeof(cls));
     attr(a, ae, "id", id, sizeof(id));
+    add_anchor(c, id);
+    if (!strcmp(tag, "a") && attr(a, ae, "name", v, sizeof(v))) add_anchor(c, v);
     for (int pass = 0; pass < 3; pass++) {
         for (int i = 0; i < c->nrules; i++) {
             rule_t *r = &c->rules[i];
@@ -545,7 +593,8 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             attr(a, ae, "alt", alt, sizeof(alt));
             if (c->img && c->images < 12 && attr(a, ae, "src", v, sizeof(v)) && url_resolve(c->base, v, url, sizeof(url))) {
                 c->images++;
-                px = c->img(url, VIEW_W - PAD - st.left, &c->p->arena, &w, &h);
+                int room = VIEW_W - PAD - st.left;
+                px = c->img(url, room > IMG_MAX_W ? IMG_MAX_W : room, &c->p->arena, &w, &h);
             }
             if (px) {
                 item_t *it = add_item(c, IT_IMG);
@@ -652,17 +701,18 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
 }
 
 void page_build(page_t *p, const char *html, size_t len, const char *base, int is_plain, image_cb_t img) {
-    static ctx_t c;
+    ctx_t c;                        // on the stack: the loader task and the UI both build pages
     memset(&c, 0, sizeof(c));
     p->arena.used = 0;
     p->nitems = p->nlinks = p->nctrls = p->nforms = 0;
     p->title[0] = 0;
     p->bg = 0xFFFF;
+    c.extra = arena_alloc(&p->arena, sizeof(extra_t));        // must stay the first allocation
     p->items = arena_alloc(&p->arena, MAX_ITEMS * sizeof(item_t));
     p->links = arena_alloc(&p->arena, MAX_LINKS * sizeof(char *));
     p->ctrls = arena_alloc(&p->arena, MAX_CTRLS * sizeof(ctrl_t));
     c.rules = arena_alloc(&p->arena, MAX_RULES * sizeof(rule_t));
-    if (!p->items || !p->links || !p->ctrls || !c.rules) { p->height = 0; return; }
+    if (!c.extra || !p->items || !p->links || !p->ctrls || !c.rules) { p->height = 0; return; }
     c.p = p;
     c.base = base;
     c.img = img;
@@ -713,4 +763,17 @@ void page_build(page_t *p, const char *html, size_t len, const char *base, int i
     }
     if (c.line_h) flush_line(&c);
     p->height = c.y + PAD;
+}
+
+int page_anchor_y(const page_t *p, const char *id) {
+    if (!p->arena.base || p->arena.used < sizeof(extra_t)) return -1;
+    const extra_t *x = (const extra_t *)p->arena.base;
+    for (int i = 0; i < x->n; i++)
+        if (!strcmp(x->a[i].id, id)) return x->a[i].y;
+    return -1;
+}
+
+const char *page_refresh_url(const page_t *p) {
+    if (!p->arena.base || p->arena.used < sizeof(extra_t)) return NULL;
+    return ((const extra_t *)p->arena.base)->refresh;
 }

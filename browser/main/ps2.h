@@ -1,5 +1,5 @@
 // browser/main/ps2.h
-// Two-port PS/2 host: keyboard + wheel mouse, strict packet framing, mouse hot-plug. Header only, C and C++.
+// Two-port PS/2 host: keyboard + wheel mouse, strict packet framing, hot-plug on both ports. Header only, C and C++.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -17,6 +17,8 @@ enum { PS2_EV_KEY = 1, PS2_EV_MOUSE = 2 };
 #define PS2_MOD_ALT   4
 #define PS2_GAP_MS    15      // longest pause allowed inside one mouse packet
 #define PS2_PROBE_MS  1500    // idle time between hot-plug checks
+#define PS2_GONE_MS   300     // clock held low this long means the socket is empty
+#define PS2_RETRY_MS  3000    // wait after a failed identify
 #define PS2_BTN_MS    15      // a button state must hold this long (longer than one 10 ms frame)
 
 typedef struct {
@@ -36,7 +38,8 @@ typedef struct {
     uint8_t armed, id, misses, last_byte, announce;
     uint8_t btn, btn_cand;              // accepted and not yet confirmed button states
     uint32_t btn_ms;
-    uint32_t rx_ms, pkt_ms, check_ms, due_ms;
+    uint32_t rx_ms, pkt_ms, check_ms, due_ms, low_ms;
+    uint8_t low_n;                      // consecutive checks that found the clock low
     volatile uint32_t qms[256];          // arrival time of each queued byte
     volatile uint8_t q[256], head, tail;   // uint8_t indexes wrap by themselves
     volatile uint8_t bit, shift, ones, tx_on, tx_byte, tx_parity;
@@ -124,14 +127,6 @@ static int ps2_send(ps2_port_t *p, uint8_t b) {
     return ps2_expect(p, 0xFA, 60);
 }
 
-static void ps2_release(ps2_port_t *p) {
-    gpio_isr_handler_remove(p->clk);
-    gpio_reset_pin(p->clk);
-    gpio_reset_pin(p->data);
-    p->kind = PS2_NONE;
-    p->armed = 0;
-}
-
 // Full reset, IntelliMouse knock and data reporting on. Returns 1 on success.
 static int ps2_setup_mouse(ps2_port_t *p) {
     if (!ps2_send(p, 0xFF) || !ps2_expect(p, 0xAA, 900)) return 0;
@@ -169,8 +164,8 @@ static int ps2_identify(ps2_port_t *p) {
 }
 
 // Returns PS2_NONE / PS2_KEYBOARD / PS2_MOUSE.
-// Port 0 stays armed when empty so a mouse can be plugged in later.
-// Port 1 is released when empty, because GPIO 5/6 are shared with the Sega pad.
+// Both ports stay armed when empty, so either device can be plugged into either one later.
+// GPIO 5/6 belong to PS/2 here: the Sega pad must stay unplugged.
 static int ps2_init_port(int idx, int data_pin, int clk_pin) {
     ps2_port_t *p = &ps2_ports[idx];
     memset((void *)p, 0, sizeof(*p));
@@ -190,7 +185,8 @@ static int ps2_init_port(int idx, int data_pin, int clk_pin) {
     gpio_intr_enable(p->clk);
     p->armed = 1;
 
-    if (ps2_identify(p) == PS2_NONE && idx != 0) ps2_release(p);
+    (void)idx;
+    ps2_identify(p);
     return p->kind;
 }
 
@@ -202,22 +198,39 @@ static int ps2_keyboard_connected(void) {
     return ps2_ports[0].kind == PS2_KEYBOARD || ps2_ports[1].kind == PS2_KEYBOARD;
 }
 
+static void ps2_forget(ps2_port_t *p) {
+    p->kind = PS2_NONE;
+    p->pkt_n = p->brk = p->ext = p->mods = p->caps = p->last_byte = 0;
+    p->btn = p->btn_cand = 0;
+    p->due_ms = 0;
+    p->low_n = 0;
+}
+
 // Hot-plug. An empty socket reads low (22k pull-downs), so checking it costs nothing.
 static void ps2_service(ps2_port_t *p) {
-    if (!p->armed || p->kind == PS2_KEYBOARD) return;
+    if (!p->armed) return;
     uint32_t now = ps2_now();
+    if (p->kind != PS2_NONE) {
+        // Unplugged: low on many checks in a row. A transfer only pulses the clock for microseconds.
+        if (gpio_get_level(p->clk)) p->low_n = 0;
+        else {
+            if (!p->low_n) p->low_ms = now;
+            if (p->low_n < 255) p->low_n++;
+            if (p->low_n >= 10 && now - p->low_ms >= PS2_GONE_MS) { ps2_forget(p); return; }
+        }
+    }
+    if (p->kind == PS2_KEYBOARD) return;                // never probe a keyboard: it could lose keys
     if (p->kind == PS2_MOUSE) {
         if (now - p->rx_ms < PS2_PROBE_MS || now - p->check_ms < PS2_PROBE_MS) return;
         p->check_ms = now;
         if (gpio_get_level(p->clk) && ps2_send(p, 0xF2)) {
             int id = ps2_read(p, 50);
             p->misses = 0;
-            // A replugged mouse forgets the wheel mode and reporting: set it up again
-            if (id >= 0 && (id != p->id && !(id == 0 && p->id == 0))) p->kind = PS2_NONE;
+            // A replugged mouse forgets the wheel mode and reporting; a keyboard answers 0xAB
+            if (id >= 0 && id != p->id) ps2_forget(p);
             else if (p->id == 0) ps2_send(p, 0xF4);
         } else if (++p->misses >= 2) {
-            p->kind = PS2_NONE;
-            p->pkt_n = 0;
+            ps2_forget(p);
         }
         return;
     }
@@ -225,7 +238,9 @@ static void ps2_service(ps2_port_t *p) {
     if (!p->due_ms) { p->due_ms = (now + 700) | 1; return; }   // let the device finish its self-test
     if ((int32_t)(now - p->due_ms) < 0) return;
     p->due_ms = 0;
-    if (ps2_identify(p) == PS2_MOUSE) p->announce = 1;
+    int kind = ps2_identify(p);
+    if (kind == PS2_MOUSE) p->announce = 1;
+    else if (kind == PS2_NONE) p->due_ms = (ps2_now() + PS2_RETRY_MS) | 1;
 }
 
 // Returns 1 if a port selected by mask (bit0 port A, bit1 port B) holds a different device than at the
@@ -254,7 +269,7 @@ static const ps2_key_t PS2_KEYS[] = {
     {0x4E,0x2D,'-','_'},{0x55,0x2E,'=','+'},{0x54,0x2F,'[','{'},{0x5B,0x30,']','}'},{0x5D,0x31,'\\','|'},
     {0x4C,0x33,';',':'},{0x52,0x34,'\'','"'},{0x0E,0x35,'`','~'},{0x41,0x36,',','<'},{0x49,0x37,'.','>'},
     {0x4A,0x38,'/','?'},{0x05,0x3A,0,0},{0x06,0x3B,0,0},{0x04,0x3C,0,0},{0x0C,0x3D,0,0},{0x03,0x3E,0,0},
-    {0x0B,0x3F,0,0},{0x07,0x45,0,0},
+    {0x0B,0x3F,0,0},{0x01,0x42,0,0},{0x07,0x45,0,0},
 };
 // Extended (E0) keys
 static const ps2_key_t PS2_EXT[] = {
@@ -305,6 +320,8 @@ static int ps2_poll(ps2_event_t *e) {
         while (p->kind != PS2_NONE && (b = ps2_read(p, 0)) >= 0) {
             memset(e, 0, sizeof(*e));
             if (p->kind == PS2_KEYBOARD) {
+                // 0xAA is never a scan code: something was just plugged in and passed its self-test
+                if (b == 0xAA && !p->brk && !p->ext) { ps2_forget(p); break; }
                 if (ps2_decode_key(p, (uint8_t)b, e)) { ps2_input_count++; return 1; }
                 continue;
             }

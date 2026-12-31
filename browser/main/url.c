@@ -85,3 +85,28 @@ void url_encode(const char *s, char *out, size_t n) {
     }
     out[len] = 0;
 }
+
+static int hexv(char c) {
+    return isdigit((unsigned char)c) ? c - '0' : isxdigit((unsigned char)c) ? (c | 32) - 'a' + 10 : -1;
+}
+
+void url_unwrap(char *url, size_t n) {
+    const char *host = strstr(url, "://");
+    if (!host) return;
+    host += 3;
+    size_t hl = strcspn(host, "/?#");
+    if (hl < 14 || strncasecmp(host + hl - 14, "duckduckgo.com", 14) || strncmp(host + hl, "/l/?", 4)) return;
+    const char *q = host + hl + 3;                      // at the '?'
+    while (q && strncmp(q + 1, "uddg=", 5)) q = strchr(q + 1, '&');
+    if (!q) return;
+    char out[URL_MAX];
+    size_t len = 0;
+    for (q += 6; *q && *q != '&' && len + 1 < sizeof(out); q++) {
+        int hi = *q == '%' ? hexv(q[1]) : -1, lo = hi < 0 ? -1 : hexv(q[2]);
+        unsigned char c = (unsigned char)*q;
+        if (lo >= 0) { c = (unsigned char)(hi << 4 | lo); q += 2; }
+        if (c > 32) out[len++] = (char)c;
+    }
+    out[len] = 0;
+    if (!strncasecmp(out, "http://", 7) || !strncasecmp(out, "https://", 8)) snprintf(url, n, "%s", out);
+}

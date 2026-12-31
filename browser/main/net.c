@@ -23,6 +23,7 @@
 typedef struct { char host[64], name[48], value[256]; uint8_t secure, host_only; } cookie_t;
 typedef struct { char location[URL_MAX], type[64], encoding[16], host[64]; } hdr_t;
 
+volatile bool cancel_load;
 static cookie_t *jar;
 static int jar_next;
 static EventGroupHandle_t events;
@@ -173,7 +174,8 @@ static int decompress(net_resp_t *r, const char *encoding) {
         if (s == TINFL_STATUS_DONE || (s == TINFL_STATUS_HAS_MORE_OUTPUT && got)) {   // truncate huge pages
             out[got] = 0;
             free(r->body);
-            r->body = (char *)out;
+            uint8_t *small = heap_caps_realloc(out, got + 1, MALLOC_CAP_SPIRAM);   // give the rest back
+            r->body = (char *)(small ? small : out);
             r->len = got;
             out = NULL;
             ok = 1;
@@ -193,6 +195,7 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
     if (!h || !cookies) goto done;
 
     for (int hop = 0; hop < 8; hop++) {
+        if (cancel_load) break;
         memset(h, 0, sizeof(*h));
         const char *host = strstr(r->url, "://");
         if (!host) break;
@@ -206,12 +209,13 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
             .crt_bundle_attach = esp_crt_bundle_attach,
             .event_handler = on_http,
             .user_data = h,
-            .user_agent = "Mozilla/5.0 (compatible; ESP32Browser/0.1)",
+            .user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
             .disable_auto_redirect = true,
         };
         esp_http_client_handle_t c = esp_http_client_init(&cfg);
         if (!c) { strcpy(r->error, "bad URL"); break; }
-        esp_http_client_set_header(c, "Accept", "text/html,text/plain,image/png,image/jpeg;q=0.9");
+        esp_http_client_set_header(c, "Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,image/png,image/jpeg,*/*;q=0.5");
+        esp_http_client_set_header(c, "Accept-Language", "en-US,en;q=0.9");
         esp_http_client_set_header(c, "Accept-Encoding", "gzip, deflate");
         cookie_header(h->host, !strncasecmp(r->url, "https", 5), cookies, 2048);
         if (cookies[0]) esp_http_client_set_header(c, "Cookie", cookies);
@@ -224,6 +228,7 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
             esp_http_client_cleanup(c);
             break;
         }
+        if (cancel_load) { esp_http_client_cleanup(c); break; }
         if ((blen && esp_http_client_write(c, post_body, blen) != blen) || esp_http_client_fetch_headers(c) < 0) {
             strcpy(r->error, "no response");
             esp_http_client_cleanup(c);
@@ -243,21 +248,27 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
 
         r->body = heap_caps_malloc(MAX_DOWNLOAD + 1, MALLOC_CAP_SPIRAM);
         if (r->body) {
-            while (r->len < MAX_DOWNLOAD) {
-                int got = esp_http_client_read(c, r->body + r->len, MAX_DOWNLOAD - r->len);
+            while (r->len < MAX_DOWNLOAD && !cancel_load) {
+                size_t want = MAX_DOWNLOAD - r->len;            // small reads keep cancel responsive
+                int got = esp_http_client_read(c, r->body + r->len, want > 2048 ? 2048 : want);
                 if (got <= 0) break;
                 r->len += got;
             }
             r->body[r->len] = 0;
+            char *small = heap_caps_realloc(r->body, r->len + 1, MALLOC_CAP_SPIRAM);
+            if (small) r->body = small;
             snprintf(r->type, sizeof(r->type), "%s", h->type);
-            ok = decompress(r, h->encoding);
-            if (!ok) strcpy(r->error, "bad compressed data");
+            if (!cancel_load) {
+                ok = decompress(r, h->encoding);
+                if (!ok) strcpy(r->error, "bad compressed data");
+            }
         } else {
             strcpy(r->error, "out of memory");
         }
         esp_http_client_cleanup(c);
         break;
     }
+    if (!ok && cancel_load) strcpy(r->error, "cancelled");
     if (!ok && !r->error[0]) strcpy(r->error, "too many redirects");
 done:
     free(h);
