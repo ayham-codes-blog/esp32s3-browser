@@ -1619,7 +1619,7 @@ static void unescape(const char *s, char *out, size_t n) {
 // [Stream] / [Save to SD] / a file in Downloads
 static void audio_action(const char *a) {
     static char src[DL_URL_MAX], title[96], name[256];
-    const char *ext = "mp3", *ref = "https://www.youtube.com/";
+    const char *ext = "mp3", *ref = NULL;
     int save = !strncmp(a, "save?", 5);
     if (!strcmp(a, "cancel")) { download_cancel(); return; }
     if (!strncmp(a, "file?n=", 7)) {
@@ -1637,11 +1637,11 @@ static void audio_action(const char *a) {
         if (dot && !strncasecmp(dot, ".m4a", 4)) ext = "m4a";
         else if (dot && !strncasecmp(dot, ".wav", 4)) ext = "wav";
         else if (dot && !strncasecmp(dot, ".aac", 4)) ext = "aac";
-        ref = NULL;
     } else if (id && n) {
         char vid[12];
         snprintf(vid, sizeof(vid), "%.11s", id + 4);
-        if (!youtube_format(vid, atoi(n + 3), src, title, sizeof(title), &ext)) { note("Reload the format page"); return; }
+        if (!youtube_format(vid, atoi(n + 3), src, title, sizeof(title), &ext)) { note("Reload the video page"); return; }
+        if (strstr(src, "googlevideo.com")) ref = "https://www.youtube.com/";
     } else return;
     if (save) note(download_start(src, title, ext, ref) ? "Download started" : "Download busy or no SD");
     else audio_play(src, title, ref);
@@ -1654,6 +1654,10 @@ static void audio_tick(void) {
     static au_state_t au_was;
     if (esp_timer_get_time() < next) return;
     next = esp_timer_get_time() + 1000000;
+    static char yt_url[DL_URL_MAX], yt_title[96];
+    if (youtube_autoplay(yt_url, yt_title, sizeof(yt_title)))
+        audio_play(yt_url, yt_title, strstr(yt_url, "googlevideo.com") ? "https://www.youtube.com/" : NULL);
+    if (youtube_stage()[0]) note(youtube_stage());
     static dl_status_t d;
     static au_status_t a;
     char s[64];

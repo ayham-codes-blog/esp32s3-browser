@@ -28,7 +28,7 @@
 #define SAVED_  DIR_ "/saved"
 #define DOWN_   "/sdcard/downloads"
 
-settings_t settings = { .brightness = 100, .dark = 1, .engine = ENGINE_FROGFIND, .zoom = 1, .searx = SEARX_DEFAULT, .volume = 60 };
+settings_t settings = { .brightness = 100, .dark = 1, .engine = ENGINE_GOOGLE, .zoom = 1, .searx = SEARX_DEFAULT, .volume = 60 };
 static int ready, nmarks, nhist;
 static entry_t *marks, *hist;                   // hist[0] is the oldest
 
@@ -103,9 +103,9 @@ static void set_entry(entry_t *e, const char *url, const char *title) {
 void storage_save_settings(void) {
     FILE *f = begin_save();
     if (!f) return;
-    fprintf(f, "brightness=%d\ndark=%d\nsearch2=%d\nzoom_step=%d\nsearx_base=%s\npiped_base=%s\ninvidious_base=%s\nvolume=%d\n",
+    fprintf(f, "brightness=%d\ndark=%d\nsearch2=%d\nzoom_step=%d\nsearx_base=%s\npiped_base=%s\ninvidious_base=%s\nvolume=%d\nseed=%d\n",
             settings.brightness, settings.dark, settings.engine, settings.zoom, settings.searx,
-            settings.piped, settings.invid, settings.volume);
+            settings.piped, settings.invid, settings.volume, settings.seed);
     end_save(f, DIR_ "/settings.cfg");
 }
 
@@ -120,6 +120,7 @@ static void load_settings(void) {
         else if (sscanf(line, "search2=%d", &v) == 1) settings.engine = v >= 0 && v < ENGINE_COUNT ? v : ENGINE_FROGFIND;
         else if (sscanf(line, "search=%d", &v) == 1)            // before Openverse, Mojeek was 6
             settings.engine = v == 6 ? 7 : v >= 0 && v < 6 ? v : ENGINE_FROGFIND;
+        else if (sscanf(line, "seed=%d", &v) == 1) settings.seed = v;
         else if (sscanf(line, "volume=%d", &v) == 1) settings.volume = v < 0 ? 0 : v > 100 ? 100 : v;
         else if (!strncmp(line, "piped_base=", 11)) { chomp(line); snprintf(settings.piped, sizeof(settings.piped), "%s", line + 11); }
         else if (!strncmp(line, "invidious_base=", 15)) { chomp(line); snprintf(settings.invid, sizeof(settings.invid), "%s", line + 15); }
@@ -138,27 +139,16 @@ static void load_settings(void) {
 
 // Sites that work without JavaScript
 static const char *const SEED[][2] = {
-    // search and reference
-    { "http://frogfind.com/", "FrogFind" },
     { "https://en.wikipedia.org/wiki/Main_Page", "Wikipedia" },
-    { "https://simple.wikipedia.org/wiki/Main_Page", "Simple Wikipedia" },
-    { "https://en.wiktionary.org/wiki/Wiktionary:Main_Page", "Wiktionary" },
-    { "https://search.marginalia.nu/", "Marginalia" },
-    { "https://wiby.me/", "Wiby" },
-    // news and tech
-    { "http://68k.news/", "68k.news" },
+    { "https://www.flickr.com/", "Flickr" },
     { "https://news.ycombinator.com/", "Hacker News" },
-    { "https://lobste.rs/", "Lobsters" },
-    { "https://text.npr.org/", "NPR Text" },
+    { "http://68k.news/", "68k.news" },
     { "https://lite.cnn.com/", "CNN Lite" },
-    { "https://www.cbc.ca/lite/news", "CBC Lite" },
-    { "https://legiblenews.com/", "Legiblenews" },
-    // weather, books and tools
+    { "https://www.npr.org/sections/news/", "NPR News" },
+    { "https://www.google.com/", "Google" },
+    { "https://lobste.rs/", "Lobsters" },
     { "http://wttr.in/Hama?T&0", "wttr.in Hama" },
     { "https://www.gutenberg.org/", "Project Gutenberg" },
-    { "https://www.rfc-editor.org/rfc-index.html", "RFC Index" },
-    { "http://info.cern.ch/", "Info.cern.ch" },
-    { "https://lite.duckduckgo.com/lite/", "DuckDuckGo Lite" },
 };
 _Static_assert(sizeof(SEED) / sizeof(SEED[0]) <= BOOKMARK_MAX, "too many default bookmarks");
 
@@ -181,6 +171,8 @@ int bookmark_reset(void) {
     return ready;
 }
 
+static int find_mark(const char *url);
+
 void storage_init(void) {
     marks = heap_caps_calloc(BOOKMARK_MAX, sizeof(entry_t), MALLOC_CAP_SPIRAM);
     hist = heap_caps_calloc(HISTORY_MAX, sizeof(entry_t), MALLOC_CAP_SPIRAM);
@@ -192,6 +184,16 @@ void storage_init(void) {
     if (nmarks < 0) {                           // first run, or no card
         seed_marks();
         save_list(DIR_ "/bookmarks.txt", marks, nmarks);
+    }
+    if (settings.seed < 2) {            // once: update an existing list and the old FrogFind default
+        static const char *const DEAD[] = { "http://frogfind.com/", "https://www.mojeek.com/", "https://lite.duckduckgo.com/lite/" };
+        for (int i = 0; i < 3; i++)
+            if (find_mark(DEAD[i]) >= 0) bookmark_toggle(DEAD[i], "");
+        for (int i = 0; i < 6; i++)
+            if (find_mark(SEED[i][0]) < 0) bookmark_toggle(SEED[i][0], SEED[i][1]);
+        if (settings.engine == ENGINE_FROGFIND) settings.engine = ENGINE_GOOGLE;
+        settings.seed = 2;
+        storage_save_settings();
     }
     nhist = load_list(DIR_ "/history.txt", hist, HISTORY_MAX);
     if (nhist < 0) nhist = 0;

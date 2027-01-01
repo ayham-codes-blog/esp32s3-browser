@@ -80,6 +80,42 @@ static const char *str(const cJSON *o, const char *k) {
     return s ? s : "";
 }
 
+// Flickr's public feed (no key). Words become tags.
+static int flickr(const char *q, net_resp_t *r, char *out, char *rep) {
+    char *url = heap_caps_malloc(URL_MAX * 5, MALLOC_CAP_SPIRAM);
+    int n = 0;
+    if (!url) return 0;
+    char *link = url + URL_MAX, *enc = url + URL_MAX * 2;
+    size_t len = (size_t)snprintf(url, URL_MAX, "https://www.flickr.com/services/feeds/photos_public.gne?format=json&nojsoncallback=1&tags=");
+    for (const char *p = q; *p && len + 2 < URL_MAX; p++) {
+        if (*p == '+' || !strncmp(p, "%20", 3)) { url[len++] = ','; if (*p == '%') p += 2; }
+        else url[len++] = *p;
+    }
+    url[len] = 0;
+    if (!net_fetch_raw(url, NULL, r)) add(rep, REP_MAX, "<br>flickr.com: %s", r->error);
+    else {
+        char *w = r->body;                              // the feed writes \' which is not valid JSON
+        for (const char *p = r->body; *p; p++) if (!(p[0] == '\\' && p[1] == '\'')) *w++ = *p;
+        *w = 0;
+        cJSON *j = r->status == 200 ? cJSON_Parse(r->body) : NULL, *it;
+        free(r->body);
+        r->body = NULL;
+        cJSON_ArrayForEach(it, cJSON_GetObjectItem(j, "items")) {
+            char img[200];
+            snprintf(img, sizeof(img), "%s", str(cJSON_GetObjectItem(it, "media"), "m"));
+            char *m = strstr(img, "_m.jpg");
+            if (!*img) continue;
+            if (m) m[1] = 'z';                          // 640 px, scaled down to the screen
+            shot(out, img, img, str(it, "link"), str(it, "title"), link, enc);
+            if (++n >= 4) break;
+        }
+        cJSON_Delete(j);
+        if (!n) add(rep, REP_MAX, "<br>flickr.com: HTTP %d, no images", r->status);
+    }
+    free(url);
+    return n;
+}
+
 // Appends the grid from Openverse or Commons; returns how many pictures it added
 static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep) {
     const char *who = commons ? "commons.wikimedia.org" : "api.openverse.org";
@@ -88,8 +124,8 @@ static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep
     if (!url) return 0;
     char *link = url + URL_MAX, *enc = url + URL_MAX * 2;
     if (commons) snprintf(url, URL_MAX, "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
-                          "&gsrnamespace=6&gsrsearch=%s&gsrlimit=6&prop=imageinfo&iiprop=url&iiurlwidth=330&format=json", q);
-    else snprintf(url, URL_MAX, "https://api.openverse.org/v1/images/?q=%s&mature=true&page_size=6", q);
+                          "&gsrnamespace=6&gsrsearch=%s&gsrlimit=4&prop=imageinfo&iiprop=url&iiurlwidth=330&format=json", q);
+    else snprintf(url, URL_MAX, "https://api.openverse.org/v1/images/?q=%s&mature=true&page_size=4", q);
     if (!net_fetch_raw(url, NULL, r)) add(rep, REP_MAX, "<br>%s: %s", who, r->error);
     else {
         cJSON *j = r->status == 200 ? cJSON_Parse(r->body) : NULL;
@@ -106,7 +142,7 @@ static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep
             if (commons && *thumb) img = thumb;         // originals are often too large to decode
             shot(out, img, *thumb ? thumb : img, str(info, commons ? "descriptionurl" : "foreign_landing_url"),
                  str(it, "title"), link, enc);
-            if (++n >= 6) break;
+            if (++n >= 4) break;
         }
         cJSON_Delete(j);
         if (!n) add(rep, REP_MAX, "<br>%s: HTTP %d, no images", who, r->status);
@@ -128,7 +164,8 @@ static int search(const char *q, net_resp_t *r) {
     char *url = rep + REP_MAX;
     grid[0] = rep[0] = 0;
     net_timeout_ms = 6000;
-    n = other(0, q, r, grid, rep);
+    n = flickr(q, r, grid, rep);
+    if (!cancel_load) n += other(0, q, r, grid, rep);
     if (!cancel_load) n += other(1, q, r, grid, rep);
     int64_t end = esp_timer_get_time() + BUDGET_US;
     net_timeout_ms = 3500;

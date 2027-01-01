@@ -19,8 +19,17 @@ struct dl_stream {
     esp_http_client_handle_t c;
     const volatile bool *cancel;
     int64_t pos, total;
-    int resumes;
+    int resumes, ranged;
+    char type[48];
 };
+
+static esp_err_t on_event(esp_http_client_event_t *e) {
+    dl_stream_t *s = e->user_data;
+    if (e->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(e->header_key, "Content-Type"))
+        snprintf(s->type, sizeof(s->type), "%s", e->header_value);
+    return ESP_OK;
+}
+const char *dl_type(const dl_stream_t *s) { return s->type[0] ? s->type : "unknown type"; }
 
 // (Re)opens at s->pos. The client keeps its URL, so a resume goes to the redirected address.
 static int reopen(dl_stream_t *s, char *err, size_t n) {
@@ -40,8 +49,13 @@ static int reopen(dl_stream_t *s, char *err, size_t n) {
             if (esp_http_client_set_redirection(s->c) != ESP_OK) { snprintf(err, n, "bad redirect"); return 0; }
             continue;
         }
-        if (st != (s->pos ? 206 : 200)) {
-            snprintf(err, n, st == 403 || st == 410 ? "link expired or refused (HTTP %d)" : "HTTP %d", st);
+        if (st == 403 && !s->pos && !s->ranged) {          // some media hosts insist on a Range
+            s->ranged = 1;
+            esp_http_client_set_header(s->c, "Range", "bytes=0-");
+            continue;
+        }
+        if (st != (s->pos ? 206 : 200) && !(s->ranged && st == 206)) {
+            snprintf(err, n, st == 403 || st == 410 ? "refused (HTTP %d)" : "HTTP %d", st);
             return 0;
         }
         if (!s->pos) s->total = len > 0 ? len : -1;
@@ -64,6 +78,8 @@ dl_stream_t *dl_open(const char *url, const char *referer, const volatile bool *
         .crt_bundle_attach = esp_crt_bundle_attach,
         .disable_auto_redirect = true,
         .user_agent = UA,
+        .event_handler = on_event,
+        .user_data = s,
     };
     s->c = esp_http_client_init(&cfg);
     if (!s->c) { snprintf(err, n, "bad URL"); free(s); return NULL; }

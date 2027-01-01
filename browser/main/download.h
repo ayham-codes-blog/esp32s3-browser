@@ -14,6 +14,7 @@ dl_stream_t *dl_open(const char *url, const char *referer, const volatile bool *
 int     dl_read(dl_stream_t *s, void *buf, int len);
 int64_t dl_length(const dl_stream_t *s);          // -1 if the server did not say
 void    dl_close(dl_stream_t *s);
+const char *dl_type(const dl_stream_t *s);         // Content-Type of the reply
 
 typedef enum { DL_IDLE, DL_RUNNING, DL_DONE, DL_FAILED, DL_CANCELLED } dl_state_t;
 typedef struct { dl_state_t state; uint32_t kb, total_kb; char path[128], error[48]; } dl_status_t;

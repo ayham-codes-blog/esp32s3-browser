@@ -26,7 +26,8 @@
 #define PREBUF   (32 * 1024)
 #define INBUF    (16 * 1024)
 #define PCM_MAX  (16 * 1024)          // bytes of one decoded frame, with room to spare
-#define BOX_MAX  (256 * 1024)         // moov / moof
+#define BOX_MAX  (256 * 1024)         // moof
+#define MOOV_MAX (3 * 1024 * 1024)    // an ordinary MP4 indexes every sample here
 #define SAMPLES  4096                 // per fragment
 
 static i2s_chan_handle_t tx;
@@ -148,6 +149,10 @@ static uint32_t trex_size, tfhd_size;
 static int nsizes, has_mvex;
 static int64_t data_off;              // first sample, relative to the moof start
 static uint64_t moof_at;
+// audio track tables of an ordinary (not fragmented) MP4; they point into the moov copy
+static const uint8_t *stsz, *stco, *stsc;
+static uint32_t stsz_n, stco_n, stsc_n, stsz_fixed;
+static int sound;                     // the trak being read is audio
 
 static void parse_esds(const uint8_t *p, const uint8_t *end) {
     p += 4;                                           // version, flags
@@ -173,6 +178,20 @@ static void walk(const uint8_t *p, const uint8_t *end, int depth) {
         uint32_t size = be32(p);
         if (size < 8 || size > (uint32_t)(end - p)) return;
         const uint8_t *t = p + 4, *b = p + 8, *e = p + size;
+        if (!memcmp(t, "trak", 4)) sound = 0;
+        if (!memcmp(t, "hdlr", 4) && e - b >= 12 && !memcmp(b + 8, "soun", 4)) sound = 1;
+        if (sound && !memcmp(t, "stsz", 4) && e - b >= 12) {
+            stsz_fixed = be32(b + 4); stsz_n = be32(b + 8); stsz = b + 12;
+            if (!stsz_fixed && stsz_n > (uint32_t)(e - stsz) / 4) stsz_n = (e - stsz) / 4;
+        }
+        if (sound && !memcmp(t, "stco", 4) && e - b >= 8) {
+            stco = b + 8; stco_n = be32(b + 4);
+            if (stco_n > (uint32_t)(e - stco) / 4) stco_n = (e - stco) / 4;
+        }
+        if (sound && !memcmp(t, "stsc", 4) && e - b >= 8) {
+            stsc = b + 8; stsc_n = be32(b + 4);
+            if (stsc_n > (uint32_t)(e - stsc) / 12) stsc_n = (e - stsc) / 12;
+        }
         if (!memcmp(t, "trak", 4) || !memcmp(t, "mdia", 4) || !memcmp(t, "minf", 4) ||
             !memcmp(t, "stbl", 4) || !memcmp(t, "traf", 4)) walk(b, e, depth + 1);
         else if (!memcmp(t, "mvex", 4)) { has_mvex = 1; walk(b, e, depth + 1); }
@@ -205,11 +224,41 @@ static void walk(const uint8_t *p, const uint8_t *end, int depth) {
     }
 }
 
+// Reads one n-byte AAC frame, puts an ADTS header in front and decodes it
+static int sample(uint32_t n) {
+    uint32_t full = n + 7;
+    if (full > INBUF) { fail("bad AAC sample"); return 0; }
+    if (take(in + 7, n) != n) return 0;
+    in[0] = 0xFF; in[1] = 0xF1;                        // synthesized ADTS header, AAC-LC
+    in[2] = 0x40 | asc_freq << 2 | asc_ch >> 2;
+    in[3] = (asc_ch & 3) << 6 | full >> 11;
+    in[4] = full >> 3;
+    in[5] = (full & 7) << 5 | 0x1F;
+    in[6] = 0xFC;
+    if (!aac_frame(in, full)) { fail("AAC decode error"); return 0; }
+    return 1;
+}
+
+// Ordinary MP4: walk the audio chunks in file order, skipping video in between
+static void play_flat(uint64_t end) {
+    uint32_t idx = 0, e = 0;
+    for (uint32_t c = 0; c < stco_n && !quit; c++) {
+        while (e + 1 < stsc_n && c + 1 >= be32(stsc + (e + 1) * 12)) e++;
+        uint32_t per = be32(stsc + e * 12 + 4);
+        uint64_t at = be32(stco + c * 4);
+        if (at < pos || at >= end) { fail("unsupported MP4 layout"); return; }
+        if (take(NULL, at - pos) != at - pos && pos != at) return;
+        for (uint32_t i = 0; i < per && idx < stsz_n && !quit; i++, idx++)
+            if (!sample(stsz_fixed ? stsz_fixed : be32(stsz + idx * 4))) return;
+    }
+}
+
 static void play_mp4(const uint8_t *first) {
     uint8_t h[16];
     memcpy(h, first, 8);
-    uint8_t *box = heap_caps_malloc(BOX_MAX, MALLOC_CAP_SPIRAM);
+    uint8_t *box = heap_caps_malloc(BOX_MAX, MALLOC_CAP_SPIRAM), *moov = NULL;
     asc_freq = -1; nsizes = 0; has_mvex = 0; trex_size = 0;
+    stsz = stco = stsc = NULL; stsz_n = stco_n = stsc_n = 0; sound = 0;
     if (!box || !aac_open()) { fail("out of memory"); free(box); return; }
     for (int have = 1; !quit; have = 0) {
         if (!have && take(h, 8) != 8) break;
@@ -219,34 +268,31 @@ static void play_mp4(const uint8_t *first) {
             size = (uint64_t)be32(h + 8) << 32 | be32(h + 12);
             head = 16;
         }
-        if (size < head) break;                       // size 0 (to end) is not fragmented audio
+        if (size < head) break;
         uint64_t body = size - head;
-        if (!memcmp(h + 4, "moov", 4) || !memcmp(h + 4, "moof", 4)) {
-            if (body > BOX_MAX || take(box, body) != body) { fail("MP4 header too large or cut"); break; }
-            int moof = h[7] == 'f';
-            if (moof) { nsizes = 0; moof_at = start; data_off = INT64_MIN; }
+        if (!memcmp(h + 4, "moov", 4)) {
+            if (moov || body > MOOV_MAX || !(moov = heap_caps_malloc(body, MALLOC_CAP_SPIRAM)) ||
+                take(moov, body) != body) { fail("MP4 header too large or cut"); break; }
+            walk(moov, moov + body, 0);
+            if (asc_freq < 0) { fail("no AAC audio track: save to SD"); break; }
+        } else if (!memcmp(h + 4, "moof", 4)) {
+            if (body > BOX_MAX || take(box, body) != body) { fail("MP4 fragment too large or cut"); break; }
+            nsizes = 0; moof_at = start; data_off = INT64_MIN;
             walk(box, box + body, 0);
-            if (!moof && asc_freq < 0) { fail("not AAC audio: save to SD"); break; }
         } else if (!memcmp(h + 4, "mdat", 4)) {
-            if (asc_freq < 0 || !nsizes) {
-                fail(has_mvex ? "bad fragment" : "flat MP4/M4A: save only in this build");
+            if (asc_freq < 0) { fail("MP4 index is at the end: save to SD"); break; }
+            if (!has_mvex) {
+                if (stsz && stco && stsc_n) play_flat(pos + body);
+                else fail("MP4 has no sample index");
                 break;
             }
             int64_t gap = data_off == INT64_MIN ? 0 : (int64_t)moof_at + data_off - (int64_t)pos;
-            if (gap < 0 || (uint64_t)gap > body || take(NULL, gap) != (size_t)gap) { fail("bad fragment offset"); break; }
+            if (!nsizes || gap < 0 || (uint64_t)gap > body || take(NULL, gap) != (size_t)gap) { fail("bad fragment"); break; }
             uint64_t left = body - gap;
             for (int i = 0; i < nsizes && !quit; i++) {
-                uint32_t n = sizes[i], full = n + 7;
-                if (n > left || full > INBUF) { fail("bad AAC sample"); goto out; }
-                if (take(in + 7, n) != n) goto out;
-                left -= n;
-                in[0] = 0xFF; in[1] = 0xF1;            // synthesized ADTS header, AAC-LC
-                in[2] = 0x40 | asc_freq << 2 | asc_ch >> 2;
-                in[3] = (asc_ch & 3) << 6 | full >> 11;
-                in[4] = full >> 3;
-                in[5] = (full & 7) << 5 | 0x1F;
-                in[6] = 0xFC;
-                if (!aac_frame(in, full)) { fail("AAC decode error"); goto out; }
+                if (sizes[i] > left) { fail("bad AAC sample"); goto out; }
+                if (!sample(sizes[i])) goto out;
+                left -= sizes[i];
             }
             take(NULL, left);
             nsizes = 0;
@@ -254,6 +300,7 @@ static void play_mp4(const uint8_t *first) {
     }
 out:
     free(box);
+    free(moov);
 }
 
 // ---------- WAV ----------

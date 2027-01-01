@@ -20,6 +20,8 @@
 #include "storage.h"
 #include "imgsearch.h"
 #include "youtube.h"
+#include "search.h"
+#include "js.h"
 
 #define MAX_DOWNLOAD (768 * 1024)
 #define MAX_PAGE     (1536 * 1024)
@@ -492,38 +494,20 @@ static int blocked(int ok, const net_resp_t *r) {
     return strstr(r->body, "anomaly-modal") || strstr(r->body, "anomaly.js") || strstr(r->body, "challenge-form") ||
            strstr(r->body, "g-recaptcha") || strstr(r->body, "/sorry/index") || strstr(r->body, "httpservice/retry/enablejs");
 }
-// Tries other engines with the same words and says so at the top of the page
-static int unblock(const char *url, net_resp_t *r, int ok) {
-    static const char *const ALT[] = { "http://frogfind.com/?q=%s", "https://www.mojeek.com/search?q=%s",
-        "https://www.google.com/search?gbv=1&q=%s",
-        "https://en.wikipedia.org/w/index.php?title=Special:Search&fulltext=1&ns0=1&search=%s" };
-    const char *q = strstr(url, "?q=");
-    if (!q) q = strstr(url, "&q=");
-    char *next = heap_caps_malloc(URL_MAX * 2, MALLOC_CAP_SPIRAM);
-    if (!q || !next) { free(next); return ok; }
-    char *words = next + URL_MAX;
-    snprintf(words, URL_MAX, "%.*s", (int)strcspn(q + 3, "&"), q + 3);
-    for (int i = 0; i < 4 && !cancel_load && blocked(ok, r); i++) {
-        if (ok) free(r->body);
-        snprintf(next, URL_MAX, ALT[i], words);
-        ok = request(next, NULL, r, 0, MAX_DOWNLOAD);
-        if (!blocked(ok, r)) {
-            static const char NOTE[] = "<p>First search engine was blocked; showing another.</p>";
-            char *body = heap_caps_malloc(r->len + sizeof(NOTE), MALLOC_CAP_SPIRAM);
-            if (body) {
-                memcpy(body, NOTE, sizeof(NOTE) - 1);
-                memcpy(body + sizeof(NOTE) - 1, r->body, r->len + 1);
-                free(r->body);
-                r->body = body;
-                r->len += sizeof(NOTE) - 1;
-            }
-        }
-    }
-    free(next);
-    return ok;
-}
 
 int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
+    // YouTube links go to the built-in player page
+    const char *vid = strstr(url, "youtube.com/watch?v=");
+    if (vid) vid += 20;
+    else if ((vid = strstr(url, "youtu.be/")) != NULL) vid += 9;
+    if (vid && strcspn(vid, "?&#/") == 11 && strncmp(url, YT_URL, strlen(YT_URL))) {
+        char yt[64];
+        snprintf(yt, sizeof(yt), YT_URL "v?id=%.11s", vid);
+        char *h = youtube_page(yt);
+        int made = local_page(r, yt, h ? h : "Out of memory");
+        free(h);
+        return made;
+    }
     if (!strncmp(url, YT_URL, strlen(YT_URL))) {
         char *h = youtube_page(url);
         int made = local_page(r, url, h ? h : "Out of memory");
@@ -543,7 +527,13 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
         return 1;
     }
     int ok = imgsearch_fetch(url, post_body, r);
-    if (!post_body && is_search(url) && !cancel_load && blocked(ok, r)) ok = unblock(url, r, ok);
+    // Google: keep its own page only if it really holds result links, else show plain results
+    if (!post_body && is_search(url) && !cancel_load && !strstr(url, "tbm=") && !strstr(url, "frogfind.com") &&
+        (blocked(ok, r) || (strstr(url, "google.com/search") && !strstr(r->body, "href=\"/url?q=")))) {
+        if (ok) free(r->body);
+        ok = search_results(url, r);
+    }
+    if (ok && !cancel_load) js_process(r);
     if (ok) snprintf(doc_url, sizeof(doc_url), "%s", r->url);
     return ok;
 }

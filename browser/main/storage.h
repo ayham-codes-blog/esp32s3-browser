@@ -7,11 +7,12 @@
 typedef struct { char url[URL_MAX]; char title[48]; } entry_t;
 #define ENGINE_COUNT 9               // 0..3 web, 4 Commons, 5 SearXNG, 6 Openverse, 7 Mojeek, 8 YouTube
 #define ENGINE_YOUTUBE 8
-#define ENGINE_FROGFIND 3            // the default
+#define ENGINE_GOOGLE 1              // the default
+#define ENGINE_FROGFIND 3
 #define SEARX_DEFAULT "https://searx.be"
 // zoom is the text size step: 0..4 = 0.5x, 1x, 1.5x, 2x, 2.5x
 #define ZOOM_STEPS 5
-typedef struct { int brightness, dark, engine, zoom; char searx[128], piped[128], invid[128]; int volume; } settings_t;
+typedef struct { int brightness, dark, engine, zoom; char searx[128], piped[128], invid[128]; int volume, seed; } settings_t;
 #define BOOKMARK_MAX 32
 #define HISTORY_MAX  64
 

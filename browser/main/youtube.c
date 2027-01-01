@@ -1,4 +1,5 @@
 // browser/main/youtube.c
+// A stream is only offered after its first bytes were actually fetched; every refusal is listed.
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,18 +14,18 @@
 static const char *const PIPED[] = { "https://api.piped.private.coffee", "https://pipedapi.kavin.rocks",
                                      "https://pipedapi.adminforge.de" };
 static const char *const INVID[] = { "https://inv.thepixora.com", "https://inv.nadeko.net", "https://invidious.nerdvpn.de" };
-// report: one line per host that failed
-
-#define FMT_MAX 12
+#define NH 3
 #define OUT_MAX (32 * 1024)
-typedef struct { char url[DL_URL_MAX], codec[8]; int kbps; long long size; } fmt_t;
-static fmt_t *fmt;
-static int nfmt;
-static char fmt_id[16], fmt_title[96];
+#define REP_MAX 2048
 
-static char report[900];
-static void add(char *o, const char *f, ...) {
-    size_t max = o == report ? sizeof(report) : OUT_MAX;
+static char *report;
+static char good_url[DL_URL_MAX], good_title[96], good_id[16], good_ext[8];
+static volatile int autoplay;
+static char stage[64];
+
+const char *youtube_stage(void) { return stage; }
+
+static void add(char *o, size_t max, const char *f, ...) {
     size_t n = strlen(o);
     va_list ap;
     va_start(ap, f);
@@ -33,9 +34,9 @@ static void add(char *o, const char *f, ...) {
 }
 static void text(char *o, const char *s) {
     for (; s && *s; s++) {
-        if (*s == '<') add(o, "&lt;");
-        else if (*s == '&') add(o, "&amp;");
-        else add(o, "%c", *s);
+        if (*s == '<') add(o, OUT_MAX, "&lt;");
+        else if (*s == '&') add(o, OUT_MAX, "&amp;");
+        else add(o, OUT_MAX, "%c", *s);
     }
 }
 static const char *str(const cJSON *o, const char *k) {
@@ -47,135 +48,196 @@ static long long num(const cJSON *o, const char *k) {          // Invidious send
     return cJSON_IsNumber(v) ? (long long)v->valuedouble : cJSON_IsString(v) ? atoll(v->valuestring) : 0;
 }
 
-// Tries your own host, then the built-in ones, briefly. need = the key a useful reply has.
-static cJSON *api(const char *own, const char *const *list, const char *path, const char *need, char *host, size_t hn) {
+static cJSON *api(const char *host, const char *path) {
     net_resp_t *r = heap_caps_malloc(sizeof(*r), MALLOC_CAP_SPIRAM);
     char *url = heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM);
     cJSON *j = NULL;
-    for (int i = -1; r && url && i < 3 && !j && !cancel_load; i++) {
-        const char *h = i < 0 ? own : list[i];
-        if (!*h) continue;
-        snprintf(url, URL_MAX, "%s%s", h, path);
-        snprintf(host, hn, "%s", h);
+    if (r && url) {
+        snprintf(url, URL_MAX, "%s%s", host, path);
+        snprintf(stage, sizeof(stage), "Asking %.40s", host + 8);
         net_timeout_ms = 6000;
         int ok = net_fetch_raw(url, NULL, r);
         net_timeout_ms = 0;
-        if (!ok) { add(report, "<br>%s: %s", h, r->error); continue; }
-        if (r->status == 200) j = cJSON_Parse(r->body);
-        free(r->body);
-        cJSON *first = cJSON_IsArray(j) ? cJSON_GetArrayItem(j, 0) : j;
-        if (j && !cJSON_GetObjectItem(first, need)) { cJSON_Delete(j); j = NULL; }
-        if (!j) add(report, "<br>%s: HTTP %d, no usable data", h, r->status);
+        if (!ok) add(report, REP_MAX, "<li>%s: %s", host, r->error);
+        else {
+            if (r->status == 200) j = cJSON_Parse(r->body);
+            if (!j) add(report, REP_MAX, "<li>%s: API HTTP %d, %.40s", host, r->status, r->type);
+            free(r->body);
+        }
     }
     free(r);
     free(url);
     return j;
 }
 
-static void search_page(char *o, const char *q) {
-    char path[640], host[128] = "";
-    snprintf(path, sizeof(path), "/search?q=%s&filter=music_songs", q);
-    cJSON *j = api(settings.piped, PIPED, path, "items", host, sizeof(host));
-    cJSON *list = cJSON_GetObjectItem(j, "items");
-    if (!cJSON_GetArraySize(list)) {
-        cJSON_Delete(j);
-        snprintf(path, sizeof(path), "/api/v1/search?q=%s&type=video", q);
-        j = api(settings.invid, INVID, path, "videoId", host, sizeof(host));
-        list = j;
+// Fetches the first bytes of a stream. 1 = it really is audio we can decode.
+static int probe(const char *host, const char *url, const char *ext) {
+    char err[64] = "", head[12] = { 0 };
+    snprintf(stage, sizeof(stage), "Testing stream %.40s", host + 8);
+    dl_stream_t *s = dl_open(url, strstr(url, "googlevideo.com") ? "https://www.youtube.com/" : NULL,
+                             &cancel_load, err, sizeof(err));
+    if (!s) { add(report, REP_MAX, "<li>%s: stream %s", host, err); return 0; }
+    int n = 0, got;
+    while (n < 12 && (got = dl_read(s, head + n, 12 - n)) > 0) n += got;
+    int ok = n == 12 && (!memcmp(head + 4, "ftyp", 4) || !memcmp(head, "ID3", 3) ||
+                         (!strcmp(ext, "mp3") && (unsigned char)head[0] == 0xFF));
+    if (!ok) add(report, REP_MAX, "<li>%s: stream is %.40s, not playable %s", host, dl_type(s), ext);
+    dl_close(s);
+    return ok;
+}
+
+static int accept(const char *host, const char *url, const char *ext) {
+    if (cancel_load || strlen(url) >= DL_URL_MAX || !probe(host, url, ext)) return 0;
+    snprintf(good_url, sizeof(good_url), "%s", url);
+    snprintf(good_ext, sizeof(good_ext), "%s", ext);
+    return 1;
+}
+
+// Best AAC (or MP3) entry of a format list; WebM/Opus cannot be decoded here
+static int pick(const char *host, const cJSON *list) {
+    const cJSON *it, *best = NULL;
+    int score = -1, mp3 = 0;
+    cJSON_ArrayForEach(it, list) {
+        const char *type = *str(it, "mimeType") ? str(it, "mimeType") : str(it, "type");
+        int m4a = !strncmp(type, "audio/mp4", 9), is3 = !strncmp(type, "audio/mpeg", 10);
+        int kbps = (int)(num(it, "bitrate") / 1000);
+        if ((!m4a && !is3) || !*str(it, "url")) continue;
+        int sc = kbps > 170 ? 1 : kbps;                 // 128k is plenty for one small speaker
+        if (sc > score) { score = sc; best = it; mp3 = is3; }
     }
-    if (!j) { add(o, "<p>No host worked:%s</p>", report); return; }
-    add(o, "<p>Answered by %s</p><ul>", host);
+    if (!best) { add(report, REP_MAX, "<li>%s: no AAC or MP3 format", host); return 0; }
+    const char *u = str(best, "url");
+    char *full = heap_caps_malloc(DL_URL_MAX * 2, MALLOC_CAP_SPIRAM);
+    if (!full) return 0;
+    snprintf(full, DL_URL_MAX * 2, "%s%s", *u == '/' ? host : "", u);
+    int ok = accept(host, full, mp3 ? "mp3" : "m4a");
+    free(full);
+    return ok;
+}
+
+static int resolve(const char *id) {
+    char path[128];
+    good_title[0] = 0;
+    for (int i = -1; i < NH && !cancel_load; i++) {
+        const char *h = i < 0 ? settings.piped : PIPED[i];
+        if (!*h) continue;
+        snprintf(path, sizeof(path), "/streams/%s", id);
+        cJSON *j = api(h, path);
+        if (!j) continue;
+        snprintf(good_title, sizeof(good_title), "%s", str(j, "title"));
+        int ok = pick(h, cJSON_GetObjectItem(j, "audioStreams"));
+        cJSON_Delete(j);
+        if (ok) return 1;
+    }
+    for (int i = -1; i < NH && !cancel_load; i++) {
+        const char *h = i < 0 ? settings.invid : INVID[i];
+        if (!*h) continue;
+        // direct endpoint first: 140 = AAC audio, 18 = ordinary 360p MP4 whose audio track we can play
+        static const int ITAG[] = { 140, 18 };
+        for (int k = 0; k < 2; k++) {
+            char url[256];
+            snprintf(url, sizeof(url), "%s/latest_version?id=%s&itag=%d&local=true", h, id, ITAG[k]);
+            if (accept(h, url, "m4a")) return 1;
+        }
+        snprintf(path, sizeof(path), "/api/v1/videos/%s?local=true", id);
+        cJSON *j = api(h, path);
+        if (!j) continue;
+        snprintf(good_title, sizeof(good_title), "%s", str(j, "title"));
+        int ok = pick(h, cJSON_GetObjectItem(j, "adaptiveFormats"));
+        cJSON_Delete(j);
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+// Ordinary videos, not the music-only filter. q is already URL encoded.
+static void search_page(char *o, const char *q) {
+    char path[640];
+    const char *host = "";
+    cJSON *j = NULL, *list = NULL;
+    for (int i = -1; i < NH * 2 && !cancel_load && !cJSON_GetArraySize(list); i++) {
+        int piped = i < NH;
+        host = i < 0 ? settings.piped : piped ? PIPED[i] : INVID[i - NH];
+        if (!*host) continue;
+        cJSON_Delete(j);
+        if (piped) snprintf(path, sizeof(path), "/search?q=%s&filter=videos", q);
+        else snprintf(path, sizeof(path), "/api/v1/search?q=%s&type=video", q);
+        j = api(host, path);
+        list = !j ? NULL : piped ? cJSON_GetObjectItem(j, "items") : j;
+    }
+    if (!cJSON_GetArraySize(list)) { add(o, OUT_MAX, "<p>No host returned results:</p><ul>%s</ul>", report); cJSON_Delete(j); return; }
+    add(o, OUT_MAX, "<p>Results from %s</p><ul>", host);
     cJSON *it;
     cJSON_ArrayForEach(it, list) {
         const char *id = str(it, "videoId"), *watch = strstr(str(it, "url"), "v=");
         if (!*id && watch) id = watch + 2;
         if (strlen(id) != 11) continue;
-        add(o, "<li><a href='" YT_URL "v?id=%s'>", id);
+        long long sec = num(it, "lengthSeconds") ? num(it, "lengthSeconds") : num(it, "duration");
+        add(o, OUT_MAX, "<li><a href='" YT_URL "v?id=%s'>", id);
         text(o, str(it, "title"));
-        add(o, "</a> ");
+        add(o, OUT_MAX, "</a><br>");
         text(o, *str(it, "author") ? str(it, "author") : str(it, "uploaderName"));
+        if (sec > 0) add(o, OUT_MAX, " | %lld:%02lld", sec / 60, sec % 60);
+        add(o, OUT_MAX, " | %s", id);
     }
-    add(o, "</ul>");
+    add(o, OUT_MAX, "</ul>");
     cJSON_Delete(j);
 }
 
-static int rank(const fmt_t *f) { return (!strcmp(f->codec, "m4a") ? 100000 : 0) + f->kbps; }
-static int cmp(const void *a, const void *b) { return rank(b) - rank(a); }
-
-static void formats_page(char *o, const char *id) {
-    char path[64], host[128] = "";
-    if (!fmt) fmt = heap_caps_calloc(FMT_MAX, sizeof(*fmt), MALLOC_CAP_SPIRAM);
-    if (!fmt) return;
-    nfmt = 0;
-    fmt_id[0] = 0;
-    snprintf(path, sizeof(path), "/streams/%s", id);
-    cJSON *j = api(settings.piped, PIPED, path, "audioStreams", host, sizeof(host));
-    cJSON *list = cJSON_GetObjectItem(j, "audioStreams");
-    if (!cJSON_GetArraySize(list)) {
-        cJSON_Delete(j);
-        snprintf(path, sizeof(path), "/api/v1/videos/%s?local=true", id);    // proxied: URLs work from your IP
-        j = api(settings.invid, INVID, path, "adaptiveFormats", host, sizeof(host));
-        list = cJSON_GetObjectItem(j, "adaptiveFormats");
+static void video_page(char *o, const char *id) {
+    autoplay = 0;
+    good_id[0] = 0;
+    if (!resolve(id)) {
+        add(o, OUT_MAX, "<h3>No host would serve this video (%s)</h3><ul>%s</ul>", id, report);
+        return;
     }
-    cJSON *it;
-    cJSON_ArrayForEach(it, list) {
-        const char *type = *str(it, "mimeType") ? str(it, "mimeType") : str(it, "type");
-        const char *u = str(it, "url");
-        if (nfmt >= FMT_MAX || strncmp(type, "audio/", 6) || !*u) continue;
-        fmt_t *f = &fmt[nfmt];
-        if (snprintf(f->url, DL_URL_MAX, "%s%s", *u == '/' ? host : "", u) >= DL_URL_MAX) continue;
-        snprintf(f->codec, sizeof(f->codec), "%s",
-                 strstr(type, "mp4") ? "m4a" : strstr(type, "mpeg") ? "mp3" : "webm");
-        f->kbps = (int)(num(it, "bitrate") / 1000);
-        f->size = num(it, "contentLength") > 0 ? num(it, "contentLength") : num(it, "clen");
-        nfmt++;
-    }
-    qsort(fmt, nfmt, sizeof(*fmt), cmp);
-    snprintf(fmt_title, sizeof(fmt_title), "%s", *str(j, "title") ? str(j, "title") : id);
-    cJSON_Delete(j);
-    if (!nfmt) { add(o, "<p>No audio formats.%s</p>", report); return; }
-    snprintf(fmt_id, sizeof(fmt_id), "%s", id);
-    add(o, "<h3>");
-    text(o, fmt_title);
-    add(o, "</h3><p>Answered by %s</p><ul>", host);
-    for (int i = 0; i < nfmt; i++) {
-        add(o, "<li>%s %d kbps %lld KB ", fmt[i].codec, fmt[i].kbps, fmt[i].size / 1024);
-        if (strcmp(fmt[i].codec, "webm")) add(o, "<a href='" AU_URL "play?id=%s&n=%d'>[Stream]</a> ", id, i);
-        else add(o, "(save only) ");
-        add(o, "<a href='" AU_URL "save?id=%s&n=%d'>[Save to SD]</a>", id, i);
-    }
-    add(o, "</ul>");
+    snprintf(good_id, sizeof(good_id), "%s", id);
+    if (!good_title[0]) snprintf(good_title, sizeof(good_title), "%s", id);
+    add(o, OUT_MAX, "<h3>");
+    text(o, good_title);
+    add(o, OUT_MAX, "</h3><p><b>Starting playback</b> (%s). Volume and Stop are in Settings.</p>"
+        "<p><a href='" AU_URL "play?id=%s&n=0'>[Play again]</a> <a href='" AU_URL "save?id=%s&n=0'>[Save to SD]</a></p>",
+        good_ext, id, id);
+    if (report[0]) add(o, OUT_MAX, "<p>Skipped:</p><ul>%s</ul>", report);
+    autoplay = 1;
 }
+
+static void *alloc_ps(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
 
 char *youtube_page(const char *url) {
     static int hooked;
     if (!hooked) {                                              // keep JSON trees out of internal RAM
-        static cJSON_Hooks h;
-        extern void *youtube_alloc(size_t n);
-        h.malloc_fn = youtube_alloc;
-        h.free_fn = free;
+        cJSON_Hooks h = { .malloc_fn = alloc_ps, .free_fn = free };
         cJSON_InitHooks(&h);
         hooked = 1;
     }
-    char *o = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
-    if (!o) return NULL;
+    if (!report) report = alloc_ps(REP_MAX);
+    char *o = alloc_ps(OUT_MAX);
+    if (!o || !report) { free(o); return NULL; }
     o[0] = report[0] = 0;
-    add(o, "<title>YouTube audio</title>");
+    add(o, OUT_MAX, "<title>YouTube</title>");
     const char *p = url + strlen(YT_URL);
     if (!strncmp(p, "s?q=", 4)) search_page(o, p + 4);
-    else if (!strncmp(p, "v?id=", 5) && strlen(p + 5) == 11) formats_page(o, p + 5);
+    else if (!strncmp(p, "v?id=", 5) && strlen(p + 5) == 11) video_page(o, p + 5);
     else if (!strncmp(p, "d?u=", 4))
-        add(o, "<p>Audio link</p><p><a href='" AU_URL "play?u=%s'>[Stream]</a> "
-               "<a href='" AU_URL "save?u=%s'>[Save to SD]</a></p>", p + 4, p + 4);
+        add(o, OUT_MAX, "<p>Audio link</p><p><a href='" AU_URL "play?u=%s'>[Stream]</a> "
+                        "<a href='" AU_URL "save?u=%s'>[Save to SD]</a></p>", p + 4, p + 4);
+    stage[0] = 0;
     return o;
 }
 
-void *youtube_alloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
-
 int youtube_format(const char *id, int i, char *url, char *title, size_t tn, const char **ext) {
-    if (!fmt || strcmp(id, fmt_id) || i < 0 || i >= nfmt) return 0;
-    snprintf(url, DL_URL_MAX, "%s", fmt[i].url);
-    snprintf(title, tn, "%s", fmt_title);
-    *ext = fmt[i].codec;
+    if (i || !good_id[0] || strcmp(id, good_id)) return 0;
+    snprintf(url, DL_URL_MAX, "%s", good_url);
+    snprintf(title, tn, "%s", good_title);
+    *ext = good_ext;
+    return 1;
+}
+
+int youtube_autoplay(char *url, char *title, size_t tn) {
+    if (!autoplay || cancel_load) return 0;
+    autoplay = 0;
+    snprintf(url, DL_URL_MAX, "%s", good_url);
+    snprintf(title, tn, "%s", good_title);
     return 1;
 }
