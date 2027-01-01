@@ -21,5 +21,7 @@ typedef struct { dl_state_t state; uint32_t kb, total_kb; char path[128], error[
 
 // Saves to /sdcard/downloads/<sanitized title>.<ext> on its own task. 0 = busy or no memory.
 int  download_start(const char *url, const char *title, const char *ext, const char *referer);
+// Saves an image under /sdcard/browser/downloads; the type is taken from its first bytes
+int  download_image(const char *url, const char *referer);
 void download_cancel(void);
 void download_status(dl_status_t *out);

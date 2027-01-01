@@ -755,7 +755,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             if (px && w <= 2 && h <= 2) return after;
             if (px) {
                 item_t *it = add_item(c, IT_IMG);
-                if (it) { it->pix = px; place(c, it, w, h); c->glue = 0; c->lone = 1; }
+                if (it) { it->pix = px; it->text = dup_n(&c->p->arena, url, strlen(url)); place(c, it, w, h); c->glue = 0; c->lone = 1; }
             } else if (alt != alt_end) {
                 word(c, "[", 1, ST_NEUTRAL);
                 text_run(c, alt, alt_end);

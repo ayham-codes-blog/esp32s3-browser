@@ -1162,12 +1162,12 @@ static void draw_bar(void) {
 }
 
 // Settings popover
-enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_VOL, P_PLAY, P_DIAG, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
+enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_VOL, P_PLAY, P_DIAG, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_RESOLVER, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
 static const char *const ZOOM_NAME[ZOOM_STEPS] = { "0.5x", "1.0x", "1.5x", "2.0x", "2.5x" };
 #define POP_X 116
 #define POP_W 202
 #define ROW_H 12
-#define POP_H (POP_ROWS * ROW_H + 20)
+#define POP_H (POP_ROWS * ROW_H + 16)
 
 static void draw_popover(void) {
     const theme_t *t = theme();
@@ -1182,6 +1182,7 @@ static void draw_popover(void) {
     snprintf(rows[P_VOL], 34, "Volume      [-] %3d%% [+]", settings.volume);
     snprintf(rows[P_PLAY], 34, "[Play/Pause]      [Stop/Beep]");
     ps2_diag(rows[P_DIAG], 34);
+    snprintf(rows[P_RESOLVER], 34, "YT resolver: %.18s", settings.resolver[0] ? settings.resolver : "off");
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", ssid_label((char *)ap.ssid), ap.rssi);
     else snprintf(rows[P_WIFI], 34, "Wi-Fi: not connected");
@@ -1198,22 +1199,23 @@ static void draw_popover(void) {
         if (i == pop_sel) lcd_fill(POP_X + 2, y, POP_W - 4, ROW_H - 1, t->edge);
         lcd_text(POP_X + 8, y + 1, rows[i], 32, t->text, 1, 0);
     }
-    lcd_text(POP_X + 8, BAR_H + POP_H - 15, storage_ready() ? "SD: saving" : "SD: none (RAM only)", 24,
+    lcd_text(POP_X + 8, BAR_H + POP_H - 13, storage_ready() ? "SD: saving" : "SD: none (RAM only)", 24,
              t->focus, 1, 0);
-    draw_tick(POP_X + POP_W - 30, BAR_H + POP_H - 15);
+    draw_tick(POP_X + POP_W - 30, BAR_H + POP_H - 13);
 }
 
-static const char *const MENU[] = { "Open", "Copy URL", "Reload", "Back", "Save offline" };
-#define MENU_ROWS 5
-#define MENU_W 80
-#define MENU_H (MENU_ROWS * 14 + 2)
-
+enum { M_NEWTAB, M_OPEN, M_IMAGE, M_COPY, M_RELOAD, M_BACK, M_SAVEPAGE };
+static const char *const MENU_NAME[] = { "Open in new tab", "Open", "Download image", "Copy link", "Reload", "Back", "Save page" };
+static int menu_rows[6], menu_n;
+static char menu_img[URL_MAX];
+#define MENU_W 100
+#define MENU_H (menu_n * 14 + 2)
 static void draw_menu(void) {
     const theme_t *t = theme();
     lcd_clip(BAR_H, LCD_H);
     lcd_fill(menu_x, menu_y, MENU_W, MENU_H, t->card);
     lcd_frame(menu_x, menu_y, MENU_W, MENU_H, t->edge);
-    for (int i = 0; i < MENU_ROWS; i++) lcd_text(menu_x + 4, menu_y + 2 + i * 14, MENU[i], 12, t->text, 1, 0);
+    for (int i = 0; i < menu_n; i++) lcd_text(menu_x + 4, menu_y + 2 + i * 14, MENU_NAME[menu_rows[i]], 16, t->text, 1, 0);
 }
 
 static void redraw(void) {
@@ -1460,6 +1462,12 @@ static void go_typed(void) {
         return;
     }
     if (!bar[0]) return;
+    if (!strncmp(bar, "resolver:", 9)) {
+        snprintf(settings.resolver, sizeof(settings.resolver), "%.127s", bar + 9);
+        storage_save_settings();
+        note("Resolver saved");
+        return;
+    }
     int piped = !strncmp(bar, "piped:", 6);
     if (piped || !strncmp(bar, "invidious:", 10)) {     // empty after the colon = built-in list only
         snprintf(piped ? settings.piped : settings.invid, sizeof(settings.piped), "%.127s", bar + (piped ? 6 : 10));
@@ -1619,7 +1627,8 @@ static void unescape(const char *s, char *out, size_t n) {
 // [Stream] / [Save to SD] / a file in Downloads
 static void audio_action(const char *a) {
     static char src[DL_URL_MAX], title[96], name[256];
-    const char *ext = "mp3", *ref = NULL;
+    const char *ext = "mp3";
+    const char *ref = NULL;
     int save = !strncmp(a, "save?", 5);
     if (!strcmp(a, "cancel")) { download_cancel(); return; }
     if (!strncmp(a, "file?n=", 7)) {
@@ -1641,7 +1650,6 @@ static void audio_action(const char *a) {
         char vid[12];
         snprintf(vid, sizeof(vid), "%.11s", id + 4);
         if (!youtube_format(vid, atoi(n + 3), src, title, sizeof(title), &ext)) { note("Reload the video page"); return; }
-        if (strstr(src, "googlevideo.com")) ref = "https://www.youtube.com/";
     } else return;
     if (save) note(download_start(src, title, ext, ref) ? "Download started" : "Download busy or no SD");
     else audio_play(src, title, ref);
@@ -1656,7 +1664,7 @@ static void audio_tick(void) {
     next = esp_timer_get_time() + 1000000;
     static char yt_url[DL_URL_MAX], yt_title[96];
     if (youtube_autoplay(yt_url, yt_title, sizeof(yt_title)))
-        audio_play(yt_url, yt_title, strstr(yt_url, "googlevideo.com") ? "https://www.youtube.com/" : NULL);
+        audio_play(yt_url, yt_title, NULL);
     if (youtube_stage()[0]) note(youtube_stage());
     static dl_status_t d;
     static au_status_t a;
@@ -1665,7 +1673,8 @@ static void audio_tick(void) {
     audio_status(&a);
     if (d.state == DL_RUNNING) { snprintf(s, sizeof(s), "SD %u / %u KB", (unsigned)d.kb, (unsigned)d.total_kb); note(s); }
     else if (was == DL_RUNNING) {
-        snprintf(s, sizeof(s), "%s %.40s", d.state == DL_DONE ? "Saved" : "Download:", d.error);
+        const char *base = strrchr(d.path, '/');
+        snprintf(s, sizeof(s), "%s %.52s", d.state == DL_DONE ? "Saved" : "Download:", d.state == DL_DONE && base ? base + 1 : d.error);
         note(s);
     }
     was = d.state;
@@ -1879,6 +1888,14 @@ static void pop_action(int row, int dir) {
             bar_c = strlen(bar);
             set_keyboard(1);
             return;
+        case P_RESOLVER:
+            show_popover(0);
+            editing_bar = 1;
+            editing_searx = 0;
+            snprintf(bar, sizeof(bar), "resolver:%s", settings.resolver);
+            bar_c = strlen(bar);
+            set_keyboard(1);
+            return;
         case P_MARKS: reset_bookmarks(); return;
         case P_OFF: show_popover(0); lcd_blank(1); return;
         case P_SETUP: show_popover(0); wifi_menu(); return;
@@ -2008,14 +2025,31 @@ static void set_keyboard(int on) {
 // Right button held at least 30 ms
 static void open_menu(void) {
     if (my < BAR_H || my >= BAR_H + VIEW_H || popover) return;
-    menu_link[0] = 0;
+    menu_link[0] = menu_img[0] = 0;
     for (int i = TAB.page.nitems - 1; i >= 0; i--) {
         const item_t *it = &TAB.page.items[i];
         int y = it->y - TAB.scroll + BAR_H;
-        if (it->link >= 0 && mx >= it->x && mx < it->x + it->w && my >= y && my < y + it->h) {
-            snprintf(menu_link, sizeof(menu_link), "%s", TAB.page.links[it->link]);
-            break;
-        }
+        if (mx < it->x || mx >= it->x + it->w || my < y || my >= y + it->h) continue;
+        if (it->kind == IT_IMG && it->text && !menu_img[0]) snprintf(menu_img, sizeof(menu_img), "%s", it->text);
+        if (it->link >= 0) snprintf(menu_link, sizeof(menu_link), "%s", TAB.page.links[it->link]);
+        if (menu_link[0] || menu_img[0]) break;
+    }
+    // an image that leads to a preview page: download the full picture, not the thumbnail
+    const char *full = strncmp(menu_link, IMGVIEW_URL, strlen(IMGVIEW_URL)) ? NULL : strstr(menu_link, "?i=");
+    if (menu_img[0] && full) unescape(full + 3, menu_img, sizeof(menu_img));
+    // only ordinary pages can be opened elsewhere; buttons of built-in pages cannot
+    int page = (!strncmp(menu_link, "http", 4) || !strncmp(menu_link, "about:", 6)) &&
+               (!strstr(menu_link, ".invalid/") || !strncmp(menu_link, YT_URL, strlen(YT_URL)) ||
+                !strncmp(menu_link, IMGVIEW_URL, strlen(IMGVIEW_URL)) || !strncmp(menu_link, "https://images.invalid/", 23));
+    menu_n = 0;
+    if (menu_img[0]) menu_rows[menu_n++] = M_IMAGE;
+    if (page) menu_rows[menu_n++] = M_NEWTAB;
+    if (menu_link[0] && !menu_img[0]) menu_rows[menu_n++] = M_OPEN;
+    menu_rows[menu_n++] = M_BACK;
+    if (!menu_link[0] && !menu_img[0]) {
+        menu_rows[menu_n++] = M_COPY;
+        menu_rows[menu_n++] = M_RELOAD;
+        menu_rows[menu_n++] = M_SAVEPAGE;
     }
     menu_x = mx > LCD_W - MENU_W ? LCD_W - MENU_W : mx;
     menu_y = my > BAR_H + VIEW_H - MENU_H ? BAR_H + VIEW_H - MENU_H : my;
@@ -2024,14 +2058,30 @@ static void open_menu(void) {
 }
 
 static void menu_click(void) {
-    int row = hit(menu_x, menu_y + 1, MENU_W, MENU_ROWS * 14) ? (my - menu_y - 1) / 14 : -1;
+    int row = hit(menu_x, menu_y + 1, MENU_W, menu_n * 14) ? (my - menu_y - 1) / 14 : -1;
     menu_open = 0;
     dirty |= D_VIEW;
-    if (row == 0) { if (menu_link[0]) follow(menu_link); }
-    else if (row == 1) snprintf(clip, sizeof(clip), "%s", menu_link[0] && menu_link[0] != '#' ? menu_link : TAB.url);
-    else if (row == 2) reload();
-    else if (row == 3) go_back(-1);
-    else if (row == 4) save_offline();
+    if (row < 0 || row >= menu_n) return;
+    switch (menu_rows[row]) {
+        case M_NEWTAB: {
+            int free_slot = 0;
+            for (int i = 0; i < TAB_MAX; i++) free_slot |= !tabs[i].used;
+            if (!free_slot) { note("All 4 tabs are open"); return; }
+            new_tab();
+            navigate(menu_link, NULL, NAV_PUSH, 0);
+            dirty = D_ALL;
+            return;
+        }
+        case M_OPEN: follow(menu_link); return;
+        case M_IMAGE:
+            if (!storage_ready()) note("No SD card");
+            else note(download_image(menu_img, strstr(TAB.url, ".invalid/") ? NULL : TAB.url) ? "Saving image..." : "Download busy");
+            return;
+        case M_COPY: snprintf(clip, sizeof(clip), "%s", TAB.url); return;
+        case M_RELOAD: reload(); return;
+        case M_BACK: go_back(-1); return;
+        case M_SAVEPAGE: save_offline(); return;
+    }
 }
 
 static void click(void) {
@@ -2161,7 +2211,7 @@ static void browser_loop(void) {
         if (popover && esp_timer_get_time() >= diag_at) { diag_at = esp_timer_get_time() + 300000; dirty |= D_VIEW; }
         if (have_mouse != ps2_has(PS2_MOUSE)) { have_mouse = !have_mouse; move_pointer(); }
         if (dirty) redraw();
-        if (popover) heartbeat(POP_X + POP_W - 30, BAR_H + POP_H - 16);
+        if (popover) heartbeat(POP_X + POP_W - 30, BAR_H + POP_H - 13);
         vTaskDelay(LOOP_TICKS);
     }
 }

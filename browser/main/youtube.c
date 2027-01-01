@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
+#include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "net.h"
 #include "storage.h"
 #include "youtube.h"
@@ -22,6 +24,7 @@ static char *report;
 static char good_url[DL_URL_MAX], good_title[96], good_id[16], good_ext[8];
 static volatile int autoplay;
 static char stage[64];
+static void *alloc_ps(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
 
 const char *youtube_stage(void) { return stage; }
 
@@ -73,9 +76,8 @@ static cJSON *api(const char *host, const char *path) {
 // Fetches the first bytes of a stream. 1 = it really is audio we can decode.
 static int probe(const char *host, const char *url, const char *ext) {
     char err[64] = "", head[12] = { 0 };
-    snprintf(stage, sizeof(stage), "Testing stream %.40s", host + 8);
-    dl_stream_t *s = dl_open(url, strstr(url, "googlevideo.com") ? "https://www.youtube.com/" : NULL,
-                             &cancel_load, err, sizeof(err));
+    snprintf(stage, sizeof(stage), "Testing stream %.40s", strncmp(host, "http", 4) ? host : host + 8);
+    dl_stream_t *s = dl_open(url, NULL, &cancel_load, err, sizeof(err));
     if (!s) { add(report, REP_MAX, "<li>%s: stream %s", host, err); return 0; }
     int n = 0, got;
     while (n < 12 && (got = dl_read(s, head + n, 12 - n)) > 0) n += got;
@@ -86,7 +88,7 @@ static int probe(const char *host, const char *url, const char *ext) {
     return ok;
 }
 
-static int accept(const char *host, const char *url, const char *ext) {
+static int offer(const char *host, const char *url, const char *ext) {
     if (cancel_load || strlen(url) >= DL_URL_MAX || !probe(host, url, ext)) return 0;
     snprintf(good_url, sizeof(good_url), "%s", url);
     snprintf(good_ext, sizeof(good_ext), "%s", ext);
@@ -110,14 +112,99 @@ static int pick(const char *host, const cJSON *list) {
     char *full = heap_caps_malloc(DL_URL_MAX * 2, MALLOC_CAP_SPIRAM);
     if (!full) return 0;
     snprintf(full, DL_URL_MAX * 2, "%s%s", *u == '/' ? host : "", u);
-    int ok = accept(host, full, mp3 ? "mp3" : "m4a");
+    int ok = offer(host, full, mp3 ? "mp3" : "m4a");
     free(full);
+    return ok;
+}
+
+// ---------- YouTube's own player API ----------
+typedef struct { char *buf; size_t len; } sink_t;
+#define PLAYER_MAX (1024 * 1024)
+static char visitor[200];
+
+static esp_err_t collect(esp_http_client_event_t *e) {
+    sink_t *s = e->user_data;
+    if (e->event_id == HTTP_EVENT_ON_DATA && s->len + e->data_len < PLAYER_MAX) {
+        memcpy(s->buf + s->len, e->data, e->data_len);
+        s->len += e->data_len;
+    }
+    return cancel_load ? ESP_FAIL : ESP_OK;
+}
+
+typedef struct { const char *name, *version, *ua, *extra; const char *num; } client_t;
+static const client_t CLIENTS[] = {
+    { "ANDROID_VR", "1.65.10", "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user "
+      "Build/SQ3A.220605.009.A1) gzip", "\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,"
+      "\"osName\":\"Android\",\"osVersion\":\"12L\",", "28" },
+    { "IOS", "21.26.4", "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+      "\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",", "5" },
+    { "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) AppleWebKit/537.36", "", "85" },
+};
+
+static int innertube(const char *id, const client_t *c) {
+    char who[64];
+    snprintf(who, sizeof(who), "youtube %s", c->name);
+    snprintf(stage, sizeof(stage), "Asking YouTube (%.12s)", c->name);
+    char *body = alloc_ps(2048);
+    sink_t s = { alloc_ps(PLAYER_MAX), 0 };
+    int ok = 0;
+    if (!body || !s.buf) goto out;
+    snprintf(body, 2048, "{\"context\":{\"client\":{\"clientName\":\"%s\",\"clientVersion\":\"%s\",%s\"hl\":\"en\","
+             "\"visitorData\":\"%s\"}%s},"
+             "\"videoId\":\"%s\",\"contentCheckOk\":true,\"racyCheckOk\":true}", c->name, c->version, c->extra, visitor,
+             c->num[0] == '8' ? ",\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com/\"}" : "", id);
+    esp_http_client_config_t cfg = { .url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        .method = HTTP_METHOD_POST, .timeout_ms = 7000, .buffer_size = 4096, .buffer_size_tx = 2048,
+        .crt_bundle_attach = esp_crt_bundle_attach, .user_agent = c->ua, .event_handler = collect, .user_data = &s };
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (!h) goto out;
+    esp_http_client_set_header(h, "Content-Type", "application/json");
+    esp_http_client_set_header(h, "Accept-Encoding", "identity");
+    esp_http_client_set_header(h, "X-YouTube-Client-Name", c->num);
+    esp_http_client_set_header(h, "X-YouTube-Client-Version", c->version);
+    if (visitor[0]) esp_http_client_set_header(h, "X-Goog-Visitor-Id", visitor);
+    esp_http_client_set_post_field(h, body, strlen(body));
+    esp_err_t e = esp_http_client_perform(h);
+    int code = esp_http_client_get_status_code(h);
+    esp_http_client_cleanup(h);
+    s.buf[s.len] = 0;
+    if (e != ESP_OK) { add(report, REP_MAX, "<li>%s: %s", who, esp_err_to_name(e)); goto out; }
+    cJSON *j = code == 200 ? cJSON_Parse(s.buf) : NULL;
+    if (!j) { add(report, REP_MAX, "<li>%s: HTTP %d", who, code); goto out; }
+    const char *v = str(cJSON_GetObjectItem(j, "responseContext"), "visitorData");
+    if (*v && strlen(v) < sizeof(visitor)) strcpy(visitor, v);
+    const cJSON *play = cJSON_GetObjectItem(j, "playabilityStatus"), *data = cJSON_GetObjectItem(j, "streamingData");
+    const char *url = NULL;
+    static const int WANT[] = { 140, 18 };          // AAC audio, else the ordinary 360p MP4
+    for (int k = 0; k < 2 && !url; k++) {
+        const cJSON *it;
+        cJSON_ArrayForEach(it, cJSON_GetObjectItem(data, k ? "formats" : "adaptiveFormats"))
+            if (num(it, "itag") == WANT[k] && *str(it, "url")) { url = str(it, "url"); break; }
+    }
+    if (url) {
+        snprintf(good_title, sizeof(good_title), "%s", str(cJSON_GetObjectItem(j, "videoDetails"), "title"));
+        ok = offer(who, url, "m4a");
+    } else add(report, REP_MAX, "<li>%s: %.20s %.80s", who, str(play, "status"),
+               *str(play, "reason") ? str(play, "reason") : "no direct audio link");
+    cJSON_Delete(j);
+out:
+    free(body);
+    free(s.buf);
     return ok;
 }
 
 static int resolve(const char *id) {
     char path[128];
     good_title[0] = 0;
+    if (settings.resolver[0]) {                         // your own helper first
+        char url[256];
+        const char *mark = strstr(settings.resolver, "%s");
+        if (mark) snprintf(url, sizeof(url), "%.*s%s%s", (int)(mark - settings.resolver), settings.resolver, id, mark + 2);
+        else snprintf(url, sizeof(url), "%s/?id=%s", settings.resolver, id);
+        if (offer("resolver", url, "mp3")) { if (url[0]) strcpy(good_ext, "m4a"); return 1; }
+    }
+    for (int i = 0; i < 3 && !cancel_load; i++)
+        if (innertube(id, &CLIENTS[i])) return 1;
     for (int i = -1; i < NH && !cancel_load; i++) {
         const char *h = i < 0 ? settings.piped : PIPED[i];
         if (!*h) continue;
@@ -137,7 +224,7 @@ static int resolve(const char *id) {
         for (int k = 0; k < 2; k++) {
             char url[256];
             snprintf(url, sizeof(url), "%s/latest_version?id=%s&itag=%d&local=true", h, id, ITAG[k]);
-            if (accept(h, url, "m4a")) return 1;
+            if (offer(h, url, "m4a")) return 1;
         }
         snprintf(path, sizeof(path), "/api/v1/videos/%s?local=true", id);
         cJSON *j = api(h, path);
@@ -202,7 +289,6 @@ static void video_page(char *o, const char *id) {
     autoplay = 1;
 }
 
-static void *alloc_ps(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
 
 char *youtube_page(const char *url) {
     static int hooked;

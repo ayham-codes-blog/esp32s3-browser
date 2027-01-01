@@ -151,8 +151,69 @@ static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep
     return n;
 }
 
+static int unhex(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
+
+// Copies a value up to any character of stop, undoing %XX (if url) and &amp;
+static void value(const char *p, const char *stop, int url, char *out, size_t n) {
+    size_t len = 0;
+    while (*p && !strchr(stop, *p) && len + 1 < n) {
+        if (url && *p == '%' && p[1] && p[2]) { out[len++] = (char)(unhex(p[1]) << 4 | unhex(p[2])); p += 3; }
+        else if (!strncmp(p, "&amp;", 5)) { out[len++] = '&'; p += 5; }
+        else if (*p == '\\') p++;
+        else out[len++] = *p++;
+    }
+    out[len] = 0;
+}
+
+// Bing, Yandex or Yahoo image results (p = 0, 1, 2)
+static int scrape(int p, const char *q, net_resp_t *r, char *out, char *rep) {
+    static const char *const NAME[] = { "Bing", "Yandex", "Yahoo" };
+    static const char *const FMT[] = { "https://www.bing.com/images/search?q=%s",
+        "https://yandex.com/images/search?text=%s", "https://images.search.yahoo.com/search/images?p=%s" };
+    static const char *const KEY[] = { "murl&quot;:&quot;", "img_url=", "imgurl=" };
+    char *url = heap_caps_malloc(URL_MAX * 7, MALLOC_CAP_SPIRAM);
+    int n = 0;
+    if (!url) return 0;
+    char *link = url + URL_MAX, *enc = url + URL_MAX * 2, *img = url + URL_MAX * 5, *thumb = url + URL_MAX * 6;
+    snprintf(url, URL_MAX, FMT[p], q);
+    net_identity = 1;
+    net_timeout_ms = 4000;
+    int ok = net_fetch_raw(url, NULL, r);
+    net_identity = net_timeout_ms = 0;
+    if (!ok) add(rep, REP_MAX, "<br>%s: %s", NAME[p], r->error);
+    else {
+        const char *at = r->body;
+        while (r->status == 200 && n < 12 && (at = strstr(at, KEY[p])) != NULL) {
+            at += strlen(KEY[p]);
+            value(at, p == 0 ? "&" : p == 1 ? "&\"'" : "&\"'", p != 0, img, URL_MAX);
+            if (p == 0) value(at, "\"", 0, img, URL_MAX);
+            char *cut = p == 0 ? strstr(img, "&quot;") : NULL;
+            if (cut) *cut = 0;
+            if (strncmp(img, "http", 4)) {              // Yahoo drops the scheme
+                memmove(img + 8, img, strlen(img) < URL_MAX - 9 ? strlen(img) + 1 : 0);
+                memcpy(img, "https://", 8);
+            }
+            snprintf(thumb, URL_MAX, "%s", img);
+            const char *t = p == 0 ? strstr(at, "turl&quot;:&quot;") : p == 2 ? strstr(at, "data-src=") : NULL;
+            if (t && t - at < 1500) {
+                t += p == 0 ? 17 : 10;
+                value(t, p == 0 ? "\"<" : "\"'", 0, thumb, URL_MAX);
+                if ((cut = strstr(thumb, "&quot;")) != NULL) *cut = 0;
+            }
+            shot(out, img, thumb, url, NAME[p], link, enc);
+            n++;
+        }
+        if (!n) add(rep, REP_MAX, "<br>%s: HTTP %d, %s", NAME[p], r->status,
+                    strstr(r->body, "captcha") ? "CAPTCHA" : "no images found");
+        free(r->body);
+        r->body = NULL;
+    }
+    free(url);
+    return n;
+}
+
 // Openverse and Commons first; SearXNG only if both come up empty, on a tight clock
-static int search(const char *q, net_resp_t *r) {
+static int search(const char *q, int provider, net_resp_t *r) {
     char *out = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
     char *grid = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
     char *rep = heap_caps_malloc(REP_MAX + URL_MAX, MALLOC_CAP_SPIRAM);
@@ -163,6 +224,10 @@ static int search(const char *q, net_resp_t *r) {
     }
     char *url = rep + REP_MAX;
     grid[0] = rep[0] = 0;
+    if (provider >= 0) {
+        n = scrape(provider, q, r, grid, rep);
+        goto page;
+    }
     net_timeout_ms = 6000;
     n = flickr(q, r, grid, rep);
     if (!cancel_load) n += other(0, q, r, grid, rep);
@@ -175,14 +240,17 @@ static int search(const char *q, net_resp_t *r) {
         snprintf(url, URL_MAX, "%s/search?q=%s" SEARX_ARGS, host, q);
         if (attempt(url, r, rep, host, "SearXNG")) { ok = 1; goto done; }   // html.c draws it
     }
+page:
     net_timeout_ms = 0;
     if (cancel_load) { memset(r, 0, sizeof(*r)); strcpy(r->error, "cancelled"); goto done; }
     out[0] = 0;
-    add(out, OUT_MAX, "<title>Images</title>");
+    add(out, OUT_MAX, "<title>Images</title><p><a href='" FB_URL "%s'>All</a> | <a href='" FB_URL "%s&amp;p=0'>Bing</a> | "
+        "<a href='" FB_URL "%s&amp;p=1'>Yandex</a> | <a href='" FB_URL "%s&amp;p=2'>Yahoo</a></p>", q, q, q, q);
     if (rep[0]) add(out, OUT_MAX, "<p>%s</p>", rep);
     add(out, OUT_MAX, "<p>%s</p>", n ? grid : "No pictures found.");
     memset(r, 0, sizeof(*r));
-    snprintf(r->url, sizeof(r->url), FB_URL "%s", q);
+    if (provider >= 0) snprintf(r->url, sizeof(r->url), FB_URL "%s&p=%d", q, provider);
+    else snprintf(r->url, sizeof(r->url), FB_URL "%s", q);
     snprintf(r->type, sizeof(r->type), "text/html");
     r->body = out;
     r->len = strlen(out);
@@ -229,8 +297,10 @@ int imgsearch_fetch(const char *url, const char *post, net_resp_t *r) {
         char *words = q ? heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM) : NULL;
         if (words) {
             snprintf(words, URL_MAX, "%.*s", (int)strcspn(q + 3, "&"), q + 3);
+            const char *pv = strstr(url, "&p=");
+            int provider = !strncmp(url, FB_URL, strlen(FB_URL)) && pv && pv[3] >= '0' && pv[3] <= '2' ? pv[3] - '0' : -1;
             memset(r, 0, sizeof(*r));
-            int ok = search(words, r);
+            int ok = search(words, provider, r);
             free(words);
             return ok;
         }

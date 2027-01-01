@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 #include "download.h"
 #include "storage.h"
+#include "net.h"
 
 #define UA "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 #define CHUNK (12 * 1024)
@@ -116,13 +117,13 @@ void dl_close(dl_stream_t *s) {
 }
 
 // ---------- download task ----------
-static struct { char url[DL_URL_MAX], referer[128]; } job;
+static struct { char url[DL_URL_MAX], referer[URL_MAX]; int image; } job;
 static dl_status_t status;
 static volatile bool stop;
 static volatile bool running;
 
 // UTF-8 (Arabic etc.) is kept; only characters FAT rejects are replaced
-static void make_path(const char *title, const char *ext, char *out, size_t n) {
+static void make_path(const char *dir, const char *title, const char *ext, char *out, size_t n) {
     char name[80];
     size_t len = 0;
     for (const unsigned char *p = (const unsigned char *)title; *p && len + 1 < sizeof(name); p++)
@@ -133,8 +134,8 @@ static void make_path(const char *title, const char *ext, char *out, size_t n) {
     name[len] = 0;
     struct stat st;
     for (int i = 1; i < 100; i++) {                   // never overwrite
-        if (i == 1) snprintf(out, n, "/sdcard/downloads/%s.%s", len ? name : "audio", ext);
-        else snprintf(out, n, "/sdcard/downloads/%s (%d).%s", len ? name : "audio", i, ext);
+        if (i == 1) snprintf(out, n, "%s/%s.%s", dir, len ? name : "file", ext);
+        else snprintf(out, n, "%s/%s (%d).%s", dir, len ? name : "file", i, ext);
         if (stat(out, &st)) return;
     }
 }
@@ -143,6 +144,26 @@ static void task(void *arg) {
     char err[48] = "out of memory";
     char *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM);
     dl_stream_t *s = buf ? dl_open(job.url, job.referer, &stop, err, sizeof(err)) : NULL;
+    int first = 0, got1 = 0;
+    // an image's extension comes from its content, so read the start before naming it
+    while (s && job.image && first < 12 && (got1 = dl_read(s, buf + first, CHUNK - first)) > 0) first += got1;
+    if (s && job.image) {
+        const unsigned char *d = (const unsigned char *)buf;
+        const char *ext = first < 12 ? NULL : d[0] == 0xFF && d[1] == 0xD8 ? "jpg" : !memcmp(d, "\x89PNG", 4) ? "png" :
+                          !memcmp(d, "GIF8", 4) ? "gif" : !memcmp(d + 8, "WEBP", 4) ? "webp" : NULL;
+        if (!ext) { snprintf(err, sizeof(err), "not an image"); dl_close(s); s = NULL; }
+        else {
+            char name[64];
+            const char *end = job.url + strcspn(job.url, "?#"), *slash = end;
+            while (slash > job.url && slash[-1] != '/') slash--;
+            snprintf(name, sizeof(name), "%.*s", (int)(end - slash), slash);
+            char *dot = strrchr(name, '.');
+            if (dot) *dot = 0;
+            mkdir("/sdcard/browser", 0775);
+            mkdir("/sdcard/browser/downloads", 0775);
+            make_path("/sdcard/browser/downloads", name, ext, status.path, sizeof(status.path));
+        }
+    }
     FILE *f = s ? fopen(status.path, "wb") : NULL;
     int ok = 0;
     if (s && !f) snprintf(err, sizeof(err), "cannot write to SD");
@@ -150,6 +171,7 @@ static void task(void *arg) {
         status.total_kb = dl_length(s) > 0 ? (uint32_t)(dl_length(s) / 1024) : 0;
         uint64_t done = 0;
         int got;
+        if (first && fwrite(buf, 1, first, f) == (size_t)first) done = first;
         while ((got = dl_read(s, buf, CHUNK)) > 0) {
             if (fwrite(buf, 1, got, f) != (size_t)got) break;
             done += got;
@@ -170,13 +192,16 @@ static void task(void *arg) {
     vTaskDelete(NULL);
 }
 
-int download_start(const char *url, const char *title, const char *ext, const char *referer) {
+static int start(const char *url, const char *title, const char *ext, const char *referer, int image) {
     if (running || !storage_ready() || strlen(url) >= DL_URL_MAX) return 0;
     snprintf(job.url, sizeof(job.url), "%s", url);
     snprintf(job.referer, sizeof(job.referer), "%s", referer ? referer : "");
     memset(&status, 0, sizeof(status));
-    mkdir("/sdcard/downloads", 0775);
-    make_path(title, ext, status.path, sizeof(status.path));
+    job.image = image;
+    if (!image) {
+        mkdir("/sdcard/downloads", 0775);
+        make_path("/sdcard/downloads", title, ext, status.path, sizeof(status.path));
+    }
     status.state = DL_RUNNING;
     stop = false;
     running = true;
@@ -187,6 +212,11 @@ int download_start(const char *url, const char *title, const char *ext, const ch
     }
     return 1;
 }
+
+int download_start(const char *url, const char *title, const char *ext, const char *referer) {
+    return start(url, title, ext, referer, 0);
+}
+int download_image(const char *url, const char *referer) { return start(url, "", "", referer, 1); }
 
 void download_cancel(void) { stop = true; }
 void download_status(dl_status_t *out) { *out = status; }

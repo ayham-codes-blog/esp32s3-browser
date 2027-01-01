@@ -103,9 +103,9 @@ static void set_entry(entry_t *e, const char *url, const char *title) {
 void storage_save_settings(void) {
     FILE *f = begin_save();
     if (!f) return;
-    fprintf(f, "brightness=%d\ndark=%d\nsearch2=%d\nzoom_step=%d\nsearx_base=%s\npiped_base=%s\ninvidious_base=%s\nvolume=%d\nseed=%d\n",
+    fprintf(f, "brightness=%d\ndark=%d\nsearch2=%d\nzoom_step=%d\nsearx_base=%s\npiped_base=%s\ninvidious_base=%s\nvolume=%d\nseed=%d\nresolver=%s\n",
             settings.brightness, settings.dark, settings.engine, settings.zoom, settings.searx,
-            settings.piped, settings.invid, settings.volume, settings.seed);
+            settings.piped, settings.invid, settings.volume, settings.seed, settings.resolver);
     end_save(f, DIR_ "/settings.cfg");
 }
 
@@ -120,6 +120,7 @@ static void load_settings(void) {
         else if (sscanf(line, "search2=%d", &v) == 1) settings.engine = v >= 0 && v < ENGINE_COUNT ? v : ENGINE_FROGFIND;
         else if (sscanf(line, "search=%d", &v) == 1)            // before Openverse, Mojeek was 6
             settings.engine = v == 6 ? 7 : v >= 0 && v < 6 ? v : ENGINE_FROGFIND;
+        else if (!strncmp(line, "resolver=", 9)) { chomp(line); snprintf(settings.resolver, sizeof(settings.resolver), "%s", line + 9); }
         else if (sscanf(line, "seed=%d", &v) == 1) settings.seed = v;
         else if (sscanf(line, "volume=%d", &v) == 1) settings.volume = v < 0 ? 0 : v > 100 ? 100 : v;
         else if (!strncmp(line, "piped_base=", 11)) { chomp(line); snprintf(settings.piped, sizeof(settings.piped), "%s", line + 11); }

@@ -38,6 +38,7 @@ typedef struct { char origin[96]; esp_http_client_handle_t c; int once; } conn_t
 
 volatile bool cancel_load;
 int net_timeout_ms;
+int net_identity;
 static cookie_t *jar;
 static unsigned jar_seq;
 static conn_t conn;                      // one live connection, so only one TLS session holds memory
@@ -305,7 +306,7 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
         esp_http_client_set_header(c, "Accept", image ? "image/jpeg,image/png;q=0.9,*/*;q=0.1" :
             "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.9,image/png,image/jpeg,*/*;q=0.5");
         esp_http_client_set_header(c, "Accept-Language", "en-US,en;q=0.9");
-        esp_http_client_set_header(c, "Accept-Encoding", image ? "identity" : "gzip, deflate");
+        esp_http_client_set_header(c, "Accept-Encoding", image || net_identity ? "identity" : "gzip, deflate");
         esp_http_client_delete_header(c, "Cookie");
         esp_http_client_delete_header(c, "Referer");
         esp_http_client_delete_header(c, "Content-Type");
@@ -487,7 +488,7 @@ int net_fetch_raw(const char *url, const char *post_body, net_resp_t *r) {
 // ---------- blocked search engines ----------
 static int is_search(const char *u) {
     return !strstr(u, "fmt=images") && (strstr(u, "duckduckgo.com/") || strstr(u, "google.com/search") ||
-                                        strstr(u, "frogfind.com/?q=") || strstr(u, "mojeek.com/search"));
+                                        strstr(u, "bing.com/search?") || strstr(u, "search.yahoo.com/search"));
 }
 static int blocked(int ok, const net_resp_t *r) {
     if (!ok || !r->len || r->status == 202 || r->status == 403 || r->status == 429) return 1;
@@ -528,8 +529,9 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
     }
     int ok = imgsearch_fetch(url, post_body, r);
     // Google: keep its own page only if it really holds result links, else show plain results
-    if (!post_body && is_search(url) && !cancel_load && !strstr(url, "tbm=") && !strstr(url, "frogfind.com") &&
-        (blocked(ok, r) || (strstr(url, "google.com/search") && !strstr(r->body, "href=\"/url?q=")))) {
+    if (!post_body && is_search(url) && !cancel_load && !strstr(url, "tbm=") &&
+        (blocked(ok, r) || strstr(url, "bing.com/search?") || strstr(url, "search.yahoo.com/") ||
+         (strstr(url, "google.com/search") && !strstr(r->body, "href=\"/url?q=")))) {
         if (ok) free(r->body);
         ok = search_results(url, r);
     }

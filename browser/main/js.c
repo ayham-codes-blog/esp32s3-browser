@@ -126,6 +126,16 @@ static const char PRELUDE[] =
 "send:function(b){var r=__http(this.m,this.u,b);this.status=r[0];this.responseText=this.response=r[1]||'';this.readyState=4;"
 "if(this.onreadystatechange)this.onreadystatechange();if(this.onload)this.onload()}};\n"
 "function __P(v){return {then:function(f){var x=f?f(v):v;return x&&x.then?x:__P(x)},'catch':function(){return this}}}\n"
+"var Promise=function(f){var v;f(function(x){v=x},function(){});return __P(v)};Promise.resolve=__P;\n"
+"var localStorage=(function(){var d={};return{getItem:function(k){return k in d?d[k]:null},setItem:function(k,v){d[k]=String(v)},"
+"removeItem:function(k){delete d[k]},clear:function(){d={}}}})(),sessionStorage=localStorage;\n"
+"var history={pushState:function(){},replaceState:function(){},back:function(){},length:1};document.forms=[];\n"
+"var __b='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n"
+"function btoa(s){var o='',i=0;for(;i<s.length;i+=3){var n=s.charCodeAt(i)<<16|(s.charCodeAt(i+1)||0)<<8|(s.charCodeAt(i+2)||0);"
+"o+=__b[n>>18&63]+__b[n>>12&63]+(i+1<s.length?__b[n>>6&63]:'=')+(i+2<s.length?__b[n&63]:'=')}return o}\n"
+"function atob(s){var o='',n=0,k=0,i=0;s=String(s).replace(/[=\\s]/g,'');for(;i<s.length;i++){n=n<<6|__b.indexOf(s[i]);k+=6;"
+"if(k>=8){k-=8;o+=String.fromCharCode(n>>k&255)}}return o}\n"
+"document.body.appendChild=function(c){var t=c&&(c.innerHTML||c.textContent);if(t)__out+='<'+c.tagName.toLowerCase()+'>'+t+'</'+c.tagName.toLowerCase()+'>';return c};\n"
 "function fetch(u,o){var r=__http(o&&o.method||'GET',u,o&&o.body),t=r[1]||'';return __P({ok:r[0]>=200&&r[0]<300,status:r[0],"
 "text:function(){return __P(t)},json:function(){return __P(JSON.parse(t))}})}\n";
 
