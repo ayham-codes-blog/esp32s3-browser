@@ -24,6 +24,7 @@ static char *report;
 static char good_url[DL_URL_MAX], good_title[96], good_id[16], good_ext[8];
 static volatile int autoplay;
 static char stage[64];
+static int via_resolver;
 static void *alloc_ps(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
 
 const char *youtube_stage(void) { return stage; }
@@ -58,7 +59,7 @@ static cJSON *api(const char *host, const char *path) {
     if (r && url) {
         snprintf(url, URL_MAX, "%s%s", host, path);
         snprintf(stage, sizeof(stage), "Asking %.40s", host + 8);
-        net_timeout_ms = 6000;
+        net_timeout_ms = 5000;
         int ok = net_fetch_raw(url, NULL, r);
         net_timeout_ms = 0;
         if (!ok) add(report, REP_MAX, "<li>%s: %s", host, r->error);
@@ -154,7 +155,7 @@ static int innertube(const char *id, const client_t *c) {
              "\"videoId\":\"%s\",\"contentCheckOk\":true,\"racyCheckOk\":true}", c->name, c->version, c->extra, visitor,
              c->num[0] == '8' ? ",\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com/\"}" : "", id);
     esp_http_client_config_t cfg = { .url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-        .method = HTTP_METHOD_POST, .timeout_ms = 7000, .buffer_size = 4096, .buffer_size_tx = 2048,
+        .method = HTTP_METHOD_POST, .timeout_ms = 5000, .buffer_size = 4096, .buffer_size_tx = 2048,
         .crt_bundle_attach = esp_crt_bundle_attach, .user_agent = c->ua, .event_handler = collect, .user_data = &s };
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
     if (!h) goto out;
@@ -193,47 +194,90 @@ out:
     return ok;
 }
 
+// ---------- public mirrors, listed on the SD card so dead ones can be swapped ----------
+#define HOSTS_FILE "/sdcard/browser/audio_hosts.txt"
+#define MIRRORS 8
+typedef struct { char kind, url[96]; } mirror_t;        // c = Cobalt, p = Piped, i = Invidious
+
+static int mirrors(mirror_t *m) {
+    FILE *f = fopen(HOSTS_FILE, "r");
+    int n = 0;
+    if (!f && (f = fopen(HOSTS_FILE, "w")) != NULL) {
+        fputs("# one per line: piped|invidious|cobalt https://host\n", f);
+        for (int i = 0; i < NH; i++) fprintf(f, "piped %s\ninvidious %s\n", PIPED[i], INVID[i]);
+        fclose(f);
+        f = fopen(HOSTS_FILE, "r");
+    }
+    if (f) {
+        char line[128], kind[12];
+        while (n < MIRRORS && fgets(line, sizeof(line), f))
+            if (sscanf(line, "%11s %95s", kind, m[n].url) == 2 && (kind[0] == 'p' || kind[0] == 'i' || kind[0] == 'c'))
+                m[n++].kind = kind[0];
+        fclose(f);
+    } else for (int i = 0; i < NH; i++) {               // no card: the built-in list
+        m[n].kind = 'p'; snprintf(m[n++].url, sizeof(m->url), "%s", PIPED[i]);
+        m[n].kind = 'i'; snprintf(m[n++].url, sizeof(m->url), "%s", INVID[i]);
+    }
+    return n;
+}
+
+// Cobalt: POST the video address, get back {"url": ...}
+static int cobalt(const char *host, const char *id) {
+    char body[160];
+    snprintf(body, sizeof(body), "{\"url\":\"https://youtu.be/%s\",\"downloadMode\":\"audio\",\"audioFormat\":\"mp3\"}", id);
+    sink_t s = { alloc_ps(PLAYER_MAX), 0 };
+    esp_http_client_config_t cfg = { .url = host, .method = HTTP_METHOD_POST, .timeout_ms = 5000,
+        .crt_bundle_attach = esp_crt_bundle_attach, .event_handler = collect, .user_data = &s };
+    esp_http_client_handle_t h = s.buf ? esp_http_client_init(&cfg) : NULL;
+    int ok = 0;
+    if (h) {
+        esp_http_client_set_header(h, "Content-Type", "application/json");
+        esp_http_client_set_header(h, "Accept", "application/json");
+        esp_http_client_set_post_field(h, body, strlen(body));
+        esp_err_t e = esp_http_client_perform(h);
+        int code = esp_http_client_get_status_code(h);
+        esp_http_client_cleanup(h);
+        s.buf[s.len] = 0;
+        cJSON *j = e == ESP_OK ? cJSON_Parse(s.buf) : NULL;
+        if (*str(j, "url")) ok = offer(host, str(j, "url"), "mp3");
+        else add(report, REP_MAX, "<li>%s: cobalt HTTP %d, no link", host, code);
+        cJSON_Delete(j);
+    }
+    free(s.buf);
+    return ok;
+}
+
 static int resolve(const char *id) {
-    char path[128];
     good_title[0] = 0;
-    if (settings.resolver[0]) {                         // your own helper first
+    via_resolver = 0;
+    if (settings.resolver[0]) {                         // 1. your own helper
         char url[256];
-        const char *mark = strstr(settings.resolver, "%s");
-        if (mark) snprintf(url, sizeof(url), "%.*s%s%s", (int)(mark - settings.resolver), settings.resolver, id, mark + 2);
-        else snprintf(url, sizeof(url), "%s/?id=%s", settings.resolver, id);
-        if (offer("resolver", url, "mp3")) { if (url[0]) strcpy(good_ext, "m4a"); return 1; }
-    }
-    for (int i = 0; i < 3 && !cancel_load; i++)
-        if (innertube(id, &CLIENTS[i])) return 1;
-    for (int i = -1; i < NH && !cancel_load; i++) {
-        const char *h = i < 0 ? settings.piped : PIPED[i];
-        if (!*h) continue;
-        snprintf(path, sizeof(path), "/streams/%s", id);
-        cJSON *j = api(h, path);
-        if (!j) continue;
-        snprintf(good_title, sizeof(good_title), "%s", str(j, "title"));
-        int ok = pick(h, cJSON_GetObjectItem(j, "audioStreams"));
-        cJSON_Delete(j);
-        if (ok) return 1;
-    }
-    for (int i = -1; i < NH && !cancel_load; i++) {
-        const char *h = i < 0 ? settings.invid : INVID[i];
-        if (!*h) continue;
-        // direct endpoint first: 140 = AAC audio, 18 = ordinary 360p MP4 whose audio track we can play
-        static const int ITAG[] = { 140, 18 };
-        for (int k = 0; k < 2; k++) {
-            char url[256];
-            snprintf(url, sizeof(url), "%s/latest_version?id=%s&itag=%d&local=true", h, id, ITAG[k]);
-            if (offer(h, url, "m4a")) return 1;
+        snprintf(url, sizeof(url), "%s/stream?id=%s", settings.resolver, id);
+        if (offer("resolver", url, "mp3")) {
+            strcpy(good_ext, "m4a");
+            via_resolver = 1;
+            return 1;
         }
-        snprintf(path, sizeof(path), "/api/v1/videos/%s?local=true", id);
+    }
+    static mirror_t m[MIRRORS];                         // 2. public mirrors
+    int n = mirrors(m);
+    char path[128];
+    for (int i = -2; i < n && !cancel_load; i++) {
+        const char *h = i == -2 ? settings.piped : i == -1 ? settings.invid : m[i].url;
+        char kind = i == -2 ? 'p' : i == -1 ? 'i' : m[i].kind;
+        if (!*h) continue;
+        if (kind == 'c') { if (cobalt(h, id)) return 1; continue; }
+        if (kind == 'p') snprintf(path, sizeof(path), "/streams/%s", id);
+        else snprintf(path, sizeof(path), "/api/v1/videos/%s?local=true", id);
         cJSON *j = api(h, path);
         if (!j) continue;
         snprintf(good_title, sizeof(good_title), "%s", str(j, "title"));
-        int ok = pick(h, cJSON_GetObjectItem(j, "adaptiveFormats"));
+        int ok = pick(h, cJSON_GetObjectItem(j, kind == 'p' ? "audioStreams" : "adaptiveFormats"));
         cJSON_Delete(j);
         if (ok) return 1;
     }
+    for (int i = 0; i < 3 && !cancel_load; i++)         // 3. YouTube itself
+        if (innertube(id, &CLIENTS[i])) return 1;
     return 0;
 }
 
@@ -283,7 +327,7 @@ static void video_page(char *o, const char *id) {
     add(o, OUT_MAX, "<h3>");
     text(o, good_title);
     add(o, OUT_MAX, "</h3><p><b>Starting playback</b> (%s). Volume and Stop are in Settings.</p>"
-        "<p><a href='" AU_URL "play?id=%s&n=0'>[Play again]</a> <a href='" AU_URL "save?id=%s&n=0'>[Save to SD]</a></p>",
+        "<p><a href='" AU_URL "play?id=%s&n=0'>[Play]</a> <a href='" AU_URL "save?id=%s&n=0'>[Download Audio]</a></p>",
         good_ext, id, id);
     if (report[0]) add(o, OUT_MAX, "<p>Skipped:</p><ul>%s</ul>", report);
     autoplay = 1;
@@ -317,6 +361,15 @@ int youtube_format(const char *id, int i, char *url, char *title, size_t tn, con
     snprintf(url, DL_URL_MAX, "%s", good_url);
     snprintf(title, tn, "%s", good_title);
     *ext = good_ext;
+    return 1;
+}
+
+int youtube_download(const char *id, char *url, char *title, size_t tn, const char **ext) {
+    if (!youtube_format(id, 0, url, title, tn, ext)) return 0;
+    if (via_resolver) {
+        snprintf(url, DL_URL_MAX, "%s/download?id=%s&fmt=mp3", settings.resolver, id);
+        *ext = "mp3";
+    }
     return 1;
 }
 

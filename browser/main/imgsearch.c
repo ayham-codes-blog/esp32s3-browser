@@ -290,6 +290,23 @@ static int commons(const char *url, const char *post, net_resp_t *r) {
 }
 
 int imgsearch_fetch(const char *url, const char *post, net_resp_t *r) {
+    // Image result pages opened directly are shown as the same thumbnail grid
+    static const struct { const char *page, *key; int provider; } SITE[] = {
+        { "bing.com/images/search?", "q=", 0 }, { "yandex.com/images/search?", "text=", 1 },
+        { "images.search.yahoo.com/search/images", "p=", 2 }, { "google.com/search?", "q=", -1 } };
+    for (int i = 0; i < 4 && !post; i++) {
+        if (!strstr(url, SITE[i].page) || (i == 3 && !strstr(url, "tbm=isch") && !strstr(url, "udm=2"))) continue;
+        const char *v = strstr(url, SITE[i].key);
+        if (!v || (v[-1] != '?' && v[-1] != '&')) continue;
+        char *words = heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM);
+        if (!words) break;
+        v += strlen(SITE[i].key);
+        snprintf(words, URL_MAX, "%.*s", (int)strcspn(v, "&#"), v);
+        memset(r, 0, sizeof(*r));
+        int ok = search(words, SITE[i].provider, r);
+        free(words);
+        return ok;
+    }
     // The fallback page (and its reload), the SearXNG engine and the Openverse engine share one search
     if (!strncmp(url, FB_URL, strlen(FB_URL)) || strstr(url, "api.openverse.org/v1/images/?q=") ||
         (strstr(url, "/search?") && strstr(url, "categories=images"))) {

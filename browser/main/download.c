@@ -20,7 +20,7 @@ struct dl_stream {
     esp_http_client_handle_t c;
     const volatile bool *cancel;
     int64_t pos, total;
-    int resumes, ranged;
+    int resumes, ranged, metaint;
     char type[48];
 };
 
@@ -28,14 +28,17 @@ static esp_err_t on_event(esp_http_client_event_t *e) {
     dl_stream_t *s = e->user_data;
     if (e->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(e->header_key, "Content-Type"))
         snprintf(s->type, sizeof(s->type), "%s", e->header_value);
+    if (e->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(e->header_key, "icy-metaint"))
+        s->metaint = atoi(e->header_value);
     return ESP_OK;
 }
 const char *dl_type(const dl_stream_t *s) { return s->type[0] ? s->type : "unknown type"; }
 
 // (Re)opens at s->pos. The client keeps its URL, so a resume goes to the redirected address.
 static int reopen(dl_stream_t *s, char *err, size_t n) {
-    for (int hop = 0; hop < 8 && !*s->cancel; hop++) {
+    for (int hop = 0; hop < 10 && !*s->cancel; hop++) {
         esp_http_client_close(s->c);
+        s->metaint = 0;
         if (s->pos) {
             char range[40];
             snprintf(range, sizeof(range), "bytes=%lld-", (long long)s->pos);
@@ -66,14 +69,15 @@ static int reopen(dl_stream_t *s, char *err, size_t n) {
     return 0;
 }
 
-dl_stream_t *dl_open(const char *url, const char *referer, const volatile bool *cancel, char *err, size_t n) {
+static dl_stream_t *open_stream(const char *url, const char *referer, int icy, const volatile bool *cancel, char *err, size_t n) {
     dl_stream_t *s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_SPIRAM);
     if (!s) { snprintf(err, n, "out of memory"); return NULL; }
     s->cancel = cancel;
     s->total = -1;
     esp_http_client_config_t cfg = {
         .url = url,
-        .timeout_ms = 8000,
+        // a resolver converts before it answers
+        .timeout_ms = strstr(url, "/download?id=") ? 120000 : 8000,
         .buffer_size = 4096,
         .buffer_size_tx = 6144,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -86,9 +90,17 @@ dl_stream_t *dl_open(const char *url, const char *referer, const volatile bool *
     if (!s->c) { snprintf(err, n, "bad URL"); free(s); return NULL; }
     esp_http_client_set_header(s->c, "Accept-Encoding", "identity");
     if (referer && *referer) esp_http_client_set_header(s->c, "Referer", referer);
+    if (icy) esp_http_client_set_header(s->c, "Icy-MetaData", "1");
     if (!reopen(s, err, n)) { dl_close(s); return NULL; }
     return s;
 }
+dl_stream_t *dl_open(const char *url, const char *referer, const volatile bool *cancel, char *err, size_t n) {
+    return open_stream(url, referer, 0, cancel, err, n);
+}
+dl_stream_t *dl_open_icy(const char *url, const volatile bool *cancel, char *err, size_t n) {
+    return open_stream(url, NULL, 1, cancel, err, n);
+}
+int dl_metaint(const dl_stream_t *s) { return s->metaint; }
 
 int dl_read(dl_stream_t *s, void *buf, int len) {
     int stalls = 0;
@@ -178,6 +190,7 @@ static void task(void *arg) {
             status.kb = (uint32_t)(done / 1024);
         }
         ok = got == 0 && done > 0;
+        if (stop && done && dl_length(s) < 0) ok = 1;    // cancelling a live stream keeps the recording
         if (fclose(f)) ok = 0;
         if (!ok) {
             snprintf(err, sizeof(err), got > 0 ? "SD card full or write error" : "download cut off");
@@ -199,8 +212,9 @@ static int start(const char *url, const char *title, const char *ext, const char
     memset(&status, 0, sizeof(status));
     job.image = image;
     if (!image) {
-        mkdir("/sdcard/downloads", 0775);
-        make_path("/sdcard/downloads", title, ext, status.path, sizeof(status.path));
+        mkdir("/sdcard/browser", 0775);
+        mkdir("/sdcard/browser/downloads", 0775);
+        make_path("/sdcard/browser/downloads", title, ext, status.path, sizeof(status.path));
     }
     status.state = DL_RUNNING;
     stop = false;

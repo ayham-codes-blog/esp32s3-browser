@@ -21,6 +21,8 @@
 #include "imgsearch.h"
 #include "youtube.h"
 #include "search.h"
+#include "hub.h"
+#include "chan.h"
 #include "js.h"
 
 #define MAX_DOWNLOAD (768 * 1024)
@@ -496,7 +498,34 @@ static int blocked(int ok, const net_resp_t *r) {
            strstr(r->body, "g-recaptcha") || strstr(r->body, "/sorry/index") || strstr(r->body, "httpservice/retry/enablejs");
 }
 
+static int ends(const char *u, const char *ext) {          // path extension, before any ?
+    size_t n = strcspn(u, "?#"), k = strlen(ext);
+    return n > k && !strncasecmp(u + n - k, ext, k);
+}
+// A feed or playlist is shown as an Audio Hub page with Play / Download buttons
+static int hub_route(const char *kind, const char *url, net_resp_t *r) {
+    char *hub = heap_caps_malloc(URL_MAX * 5, MALLOC_CAP_SPIRAM);
+    if (!hub) return 0;
+    char *enc = hub + URL_MAX;
+    url_encode(url, enc, URL_MAX * 3);
+    snprintf(hub, URL_MAX, HUB_URL "%s?u=%s", kind, enc);
+    char *h = hub_page(hub);
+    int made = local_page(r, hub, h ? h : "Out of memory");
+    free(h);
+    free(hub);
+    return made;
+}
+
 int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
+    if (!strncmp(url, HUB_URL, strlen(HUB_URL))) {
+        char *h = hub_page(url);
+        int made = local_page(r, url, h ? h : "Out of memory");
+        free(h);
+        return made;
+    }
+    if (!post_body && chan_fetch(url, r)) return 1;
+    if (!post_body && ends(url, ".rss")) return hub_route("f", url, r);
+    if (!post_body && (ends(url, ".m3u") || ends(url, ".pls"))) return hub_route("m", url, r);
     // YouTube links go to the built-in player page
     const char *vid = strstr(url, "youtube.com/watch?v=");
     if (vid) vid += 20;
@@ -529,11 +558,16 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
     }
     int ok = imgsearch_fetch(url, post_body, r);
     // Google: keep its own page only if it really holds result links, else show plain results
-    if (!post_body && is_search(url) && !cancel_load && !strstr(url, "tbm=") &&
+    if (!post_body && is_search(url) && !cancel_load && !strstr(url, "tbm=") && !strstr(url, "udm=2") && !strstr(url, "images.search") &&
         (blocked(ok, r) || strstr(url, "bing.com/search?") || strstr(url, "search.yahoo.com/") ||
          (strstr(url, "google.com/search") && !strstr(r->body, "href=\"/url?q=")))) {
         if (ok) free(r->body);
         ok = search_results(url, r);
+    }
+    if (ok && !cancel_load && !post_body && r->len > 100 && !strncmp(r->body + strspn(r->body, "\xEF\xBB\xBF \r\n"), "<?xml", 5) &&
+        strstr(r->body, "<rss") && strstr(r->body, "<enclosure")) {
+        free(r->body);
+        return hub_route("f", url, r);
     }
     if (ok && !cancel_load) js_process(r);
     if (ok) snprintf(doc_url, sizeof(doc_url), "%s", r->url);

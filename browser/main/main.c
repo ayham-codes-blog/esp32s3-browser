@@ -26,6 +26,7 @@
 #include "storage.h"
 #include "audio.h"
 #include "youtube.h"
+#include "hub.h"
 #include "url.h"
 #include "esp_http_server.h"
 #include "esp_netif.h"
@@ -1181,7 +1182,10 @@ static void draw_popover(void) {
     snprintf(rows[P_ZOOM], 34, "Text zoom: %s  (Ctrl -/=)", ZOOM_NAME[settings.zoom]);
     snprintf(rows[P_VOL], 34, "Volume      [-] %3d%% [+]", settings.volume);
     snprintf(rows[P_PLAY], 34, "[Play/Pause]      [Stop/Beep]");
-    ps2_diag(rows[P_DIAG], 34);
+    au_status_t now;
+    audio_status(&now);
+    if (now.state == AU_PLAYING && now.song[0]) snprintf(rows[P_DIAG], 34, "%.33s", now.song);   // StreamTitle
+    else ps2_diag(rows[P_DIAG], 34);
     snprintf(rows[P_RESOLVER], 34, "YT resolver: %.18s", settings.resolver[0] ? settings.resolver : "off");
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", ssid_label((char *)ap.ssid), ap.rssi);
@@ -1462,6 +1466,10 @@ static void go_typed(void) {
         return;
     }
     if (!bar[0]) return;
+    if (!strcasecmp(bar, "audio") || !strcasecmp(bar, "radio")) {
+        navigate(HUB_URL, NULL, NAV_PUSH, 0);
+        return;
+    }
     if (!strncmp(bar, "resolver:", 9)) {
         snprintf(settings.resolver, sizeof(settings.resolver), "%.127s", bar + 9);
         storage_save_settings();
@@ -1631,15 +1639,27 @@ static void audio_action(const char *a) {
     const char *ref = NULL;
     int save = !strncmp(a, "save?", 5);
     if (!strcmp(a, "cancel")) { download_cancel(); return; }
+    if (!strncmp(a, "fav?n=", 6) || !strncmp(a, "unfav?n=", 8)) {
+        int keep = a[0] == 'f';
+        int ok = hub_favorite((unsigned)strtoul(strchr(a, '=') + 1, NULL, 10), keep);
+        note(!ok ? "No SD card or old page" : keep ? "Added to favourites" : "Removed");
+        if (ok && !keep) reload();
+        return;
+    }
     if (!strncmp(a, "file?n=", 7)) {
         unescape(a + 7, name, sizeof(name));
         if (strchr(name, '/')) return;
-        snprintf(src, sizeof(src), "/sdcard/downloads/%s", name);
+        snprintf(src, sizeof(src), "/sdcard/browser/downloads/%s", name);
         audio_play(src, name, NULL);
         return;
     }
     const char *u = strstr(a, "?u="), *id = strstr(a, "?id="), *n = strstr(a, "&n=");
-    if (u) {                                            // a pasted or linked audio URL
+    if (!strncmp(a, "play?n=", 7) || !strncmp(a, "save?n=", 7)) {       // an Audio Hub item
+        if (!hub_item((unsigned)strtoul(a + 7, NULL, 10), src, sizeof(src), title, sizeof(title), &ext)) {
+            note("Reload the page");
+            return;
+        }
+    } else if (u) {                                     // a pasted or linked audio URL
         unescape(u + 3, src, sizeof(src));
         const char *slash = strrchr(src, '/'), *dot = strrchr(src, '.');
         snprintf(title, sizeof(title), "%.*s", (int)strcspn(slash ? slash + 1 : src, ".?"), slash ? slash + 1 : src);
@@ -1649,7 +1669,9 @@ static void audio_action(const char *a) {
     } else if (id && n) {
         char vid[12];
         snprintf(vid, sizeof(vid), "%.11s", id + 4);
-        if (!youtube_format(vid, atoi(n + 3), src, title, sizeof(title), &ext)) { note("Reload the video page"); return; }
+        int got = save ? youtube_download(vid, src, title, sizeof(title), &ext)
+                       : youtube_format(vid, atoi(n + 3), src, title, sizeof(title), &ext);
+        if (!got) { note("Reload the video page"); return; }
     } else return;
     if (save) note(download_start(src, title, ext, ref) ? "Download started" : "Download busy or no SD");
     else audio_play(src, title, ref);
@@ -1683,6 +1705,11 @@ static void audio_tick(void) {
         note(s);
     }
     au_was = a.state;
+    static char song_was[96];
+    if (a.state == AU_PLAYING && strcmp(a.song, song_was)) {
+        snprintf(song_was, sizeof(song_was), "%s", a.song);
+        if (a.song[0]) { snprintf(s, sizeof(s), "%.60s", a.song); note(s); }
+    }
 }
 
 static void follow(const char *link) {
@@ -1694,7 +1721,8 @@ static void follow(const char *link) {
         return;
     }
     if (!strncmp(link, AU_URL, strlen(AU_URL))) {         // only our own pages can use these
-        if (!strcmp(TAB.url, "about:history") || !strncmp(TAB.url, YT_URL, strlen(YT_URL)))
+        if (!strcmp(TAB.url, "about:history") || !strncmp(TAB.url, YT_URL, strlen(YT_URL)) ||
+            !strncmp(TAB.url, HUB_URL, strlen(HUB_URL)))
             audio_action(link + strlen(AU_URL));
         return;
     }
@@ -1999,7 +2027,7 @@ static void on_key(const ps2_event_t *e) {
         case 0x3D: if (CONFIG_BROWSER_PROXY_PREFIX[0]) { proxy_on = !proxy_on; dirty |= D_BAR; } break;   // F4
         case 0x28: case 0x58: activate(TAB.focus); break;
         case 0x2A: go_back(-1); break;
-        case 0x29: audio_stop(); TAB.focus = -1; dirty |= D_VIEW; break;
+        case 0x29: audio_stop(); download_cancel(); TAB.focus = -1; dirty |= D_VIEW; break;
         case 0x52: scroll_by(-24); break;
         case 0x51: scroll_by(24); break;
         case 0x4B: scroll_by(-(VIEW_H - 24)); break;

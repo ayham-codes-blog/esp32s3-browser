@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "audio.h"
 #include "download.h"
+#include "icy.h"
 
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_ONLY_MP3
@@ -55,7 +56,10 @@ static void reader(void *arg) {
     FILE *f = NULL;
     dl_stream_t *s = NULL;
     if (cur.src[0] == '/') f = fopen(cur.src, "rb");
-    else s = dl_open(cur.src, cur.referer, &quit, err, sizeof(err));
+    else if (cur.referer[0]) s = dl_open(cur.src, cur.referer, &quit, err, sizeof(err));
+    else s = dl_open_icy(cur.src, &quit, err, sizeof(err));     // radio sends song titles if asked
+    static icy_t icy;
+    icy_init(&icy, s ? dl_metaint(s) : 0);
     if (!buf || (!f && !s)) fail(err);
     else while (!quit) {
         int got = f ? (int)fread(buf, 1, 8192, f) : dl_read(s, buf, 8192);
@@ -63,6 +67,7 @@ static void reader(void *arg) {
             if (got < 0 || (f && ferror(f))) fail("stream lost");
             break;
         }
+        if (s) got = icy_strip(&icy, buf, got, st.song, sizeof(st.song));
         for (int put = 0; put < got && !quit;)
             put += xStreamBufferSend(ring, buf + put, got - put, pdMS_TO_TICKS(100));
     }
@@ -406,7 +411,7 @@ static void run(void *arg) {
         pos = frames_out = 0;
         st.seconds = 0;
         st.state = AU_BUFFERING;
-        st.info[0] = 0;
+        st.info[0] = st.song[0] = 0;
         snprintf(st.title, sizeof(st.title), "%s", cur.title);
         if (!strcmp(cur.src, "tone:")) { tone(); if (st.state != AU_ERROR) st.state = AU_STOPPED; continue; }
         if (xTaskCreate(reader, "au_read", 10240, NULL, 5, NULL) != pdPASS) { fail("out of memory"); continue; }

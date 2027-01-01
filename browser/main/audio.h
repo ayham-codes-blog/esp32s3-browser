@@ -2,7 +2,7 @@
 #pragma once
 
 typedef enum { AU_STOPPED, AU_BUFFERING, AU_PLAYING, AU_PAUSED, AU_ERROR } au_state_t;
-typedef struct { au_state_t state; int volume, rate; unsigned seconds; char title[64], info[64]; } au_status_t;
+typedef struct { au_state_t state; int volume, rate; unsigned seconds; char title[64], info[64], song[96]; } au_status_t;
 
 void audio_init(void);                              // call once, after storage_init()
 // src is http(s)://... or a /sdcard/... path. Replaces whatever is playing; returns at once.

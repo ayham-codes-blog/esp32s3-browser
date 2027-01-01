@@ -26,7 +26,7 @@
 #define SD_SCK  13
 #define DIR_    "/sdcard/browser"
 #define SAVED_  DIR_ "/saved"
-#define DOWN_   "/sdcard/downloads"
+#define DOWN_   DIR_ "/downloads"
 
 settings_t settings = { .brightness = 100, .dark = 1, .engine = ENGINE_GOOGLE, .zoom = 1, .searx = SEARX_DEFAULT, .volume = 60 };
 static int ready, nmarks, nhist;
@@ -140,6 +140,7 @@ static void load_settings(void) {
 
 // Sites that work without JavaScript
 static const char *const SEED[][2] = {
+    { "https://hub.invalid/", "Audio Hub" },
     { "https://en.wikipedia.org/wiki/Main_Page", "Wikipedia" },
     { "https://www.flickr.com/", "Flickr" },
     { "https://news.ycombinator.com/", "Hacker News" },
@@ -186,14 +187,19 @@ void storage_init(void) {
         seed_marks();
         save_list(DIR_ "/bookmarks.txt", marks, nmarks);
     }
+    if (settings.seed == 2) {           // once: add the Audio Hub to an existing list
+        if (find_mark(SEED[0][0]) < 0) bookmark_toggle(SEED[0][0], SEED[0][1]);
+        settings.seed = 3;
+        storage_save_settings();
+    }
     if (settings.seed < 2) {            // once: update an existing list and the old FrogFind default
         static const char *const DEAD[] = { "http://frogfind.com/", "https://www.mojeek.com/", "https://lite.duckduckgo.com/lite/" };
         for (int i = 0; i < 3; i++)
             if (find_mark(DEAD[i]) >= 0) bookmark_toggle(DEAD[i], "");
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < 7; i++)
             if (find_mark(SEED[i][0]) < 0) bookmark_toggle(SEED[i][0], SEED[i][1]);
         if (settings.engine == ENGINE_FROGFIND) settings.engine = ENGINE_GOOGLE;
-        settings.seed = 2;
+        settings.seed = 3;
         storage_save_settings();
     }
     nhist = load_list(DIR_ "/history.txt", hist, HISTORY_MAX);

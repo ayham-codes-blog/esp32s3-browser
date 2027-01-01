@@ -9,5 +9,7 @@
 char *youtube_page(const char *url);
 // 1 once after a video page found a working stream: main.c starts it
 int youtube_autoplay(char *url, char *title, size_t tn);
+// Where [Download Audio] fetches from (the resolver can convert to MP3)
+int youtube_download(const char *id, char *url, char *title, size_t tn, const char **ext);
 int youtube_format(const char *id, int i, char *url, char *title, size_t tn, const char **ext);
 const char *youtube_stage(void);           // what the resolver is doing now, "" when idle
