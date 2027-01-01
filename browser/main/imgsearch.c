@@ -14,7 +14,7 @@
 #define FB_URL    "https://images.invalid/s?q="   // address of the fallback page; F5 runs it all again
 #define OUT_MAX   (48 * 1024)
 #define REP_MAX   2048
-#define BUDGET_US (90 * 1000000LL)                // then stop trying SearXNG hosts
+#define BUDGET_US (15 * 1000000LL)                // total for the optional SearXNG fallback
 #define SEARX_ARGS "&categories=images&engines=google%%20images,bing%%20images,duckduckgo%%20images," \
                    "qwant%%20images&safesearch=0&format=json"
 
@@ -68,7 +68,7 @@ static void shot(char *o, const char *img, const char *thumb, const char *src, c
     link[len - 1] = 0;
     add(o, OUT_MAX, "<a href='");
     esc(o, link);
-    add(o, OUT_MAX, "'><img data-w='148' src='");
+    add(o, OUT_MAX, "'><img data-w='308' src='");
     esc(o, thumb);
     add(o, OUT_MAX, "' data-fallback='");
     esc(o, img);
@@ -88,8 +88,8 @@ static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep
     if (!url) return 0;
     char *link = url + URL_MAX, *enc = url + URL_MAX * 2;
     if (commons) snprintf(url, URL_MAX, "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
-                          "&gsrnamespace=6&gsrsearch=%s&gsrlimit=12&prop=imageinfo&iiprop=url&iiurlwidth=330&format=json", q);
-    else snprintf(url, URL_MAX, "https://api.openverse.org/v1/images/?q=%s&mature=true&page_size=12", q);
+                          "&gsrnamespace=6&gsrsearch=%s&gsrlimit=6&prop=imageinfo&iiprop=url&iiurlwidth=330&format=json", q);
+    else snprintf(url, URL_MAX, "https://api.openverse.org/v1/images/?q=%s&mature=true&page_size=6", q);
     if (!net_fetch_raw(url, NULL, r)) add(rep, REP_MAX, "<br>%s: %s", who, r->error);
     else {
         cJSON *j = r->status == 200 ? cJSON_Parse(r->body) : NULL;
@@ -106,7 +106,7 @@ static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep
             if (commons && *thumb) img = thumb;         // originals are often too large to decode
             shot(out, img, *thumb ? thumb : img, str(info, commons ? "descriptionurl" : "foreign_landing_url"),
                  str(it, "title"), link, enc);
-            if (++n >= 12) break;
+            if (++n >= 6) break;
         }
         cJSON_Delete(j);
         if (!n) add(rep, REP_MAX, "<br>%s: HTTP %d, no images", who, r->status);
@@ -115,60 +115,48 @@ static int other(int commons, const char *q, net_resp_t *r, char *out, char *rep
     return n;
 }
 
-static int fallback(const char *q, net_resp_t *r, char *rep) {
+// Openverse and Commons first; SearXNG only if both come up empty, on a tight clock
+static int search(const char *q, net_resp_t *r) {
     char *out = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
     char *grid = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
-    if (!out || !grid) {
-        free(out);
-        free(grid);
-        memset(r, 0, sizeof(*r));
+    char *rep = heap_caps_malloc(REP_MAX + URL_MAX, MALLOC_CAP_SPIRAM);
+    int n = 0, ok = 0;
+    if (!out || !grid || !rep) {
         strcpy(r->error, "out of memory");
-        return 0;
+        goto done;
     }
-    grid[0] = 0;
-    const char *used = "Openverse";
-    if (!other(0, q, r, grid, rep)) {
-        used = "Wikimedia Commons";
-        if (cancel_load || !other(1, q, r, grid, rep)) used = NULL;
+    char *url = rep + REP_MAX;
+    grid[0] = rep[0] = 0;
+    net_timeout_ms = 6000;
+    n = other(0, q, r, grid, rep);
+    if (!cancel_load) n += other(1, q, r, grid, rep);
+    int64_t end = esp_timer_get_time() + BUDGET_US;
+    net_timeout_ms = 3500;
+    for (int i = -1; !n && i < NHOSTS && !cancel_load && esp_timer_get_time() < end; i++) {
+        const char *host = i < 0 ? settings.searx : HOSTS[i];       // your own host first
+        if (i >= 0 && !strcmp(host, settings.searx)) continue;
+        snprintf(url, URL_MAX, "%s/search?q=%s" SEARX_ARGS, host, q);
+        if (attempt(url, r, rep, host, "SearXNG")) { ok = 1; goto done; }   // html.c draws it
     }
+    net_timeout_ms = 0;
+    if (cancel_load) { memset(r, 0, sizeof(*r)); strcpy(r->error, "cancelled"); goto done; }
     out[0] = 0;
-    add(out, OUT_MAX, "<title>Images</title><p><b>SearXNG failed.</b> %s%s</p><p>",
-        used ? "Showing " : "No other source had pictures.", used ? used : "");
-    add(out, OUT_MAX, "%s</p><p>%s</p>", rep, grid);
-    free(grid);
+    add(out, OUT_MAX, "<title>Images</title>");
+    if (rep[0]) add(out, OUT_MAX, "<p>%s</p>", rep);
+    add(out, OUT_MAX, "<p>%s</p>", n ? grid : "No pictures found.");
     memset(r, 0, sizeof(*r));
     snprintf(r->url, sizeof(r->url), FB_URL "%s", q);
     snprintf(r->type, sizeof(r->type), "text/html");
     r->body = out;
     r->len = strlen(out);
     r->status = 200;
-    return 1;
-}
-
-static int searx(const char *url, net_resp_t *r) {
-    const char *path = strstr(url, "/search?"), *q = strstr(url, "?q=");
-    char *next = heap_caps_malloc(URL_MAX * 2 + REP_MAX, MALLOC_CAP_SPIRAM);
-    if (!path || !q || !next) { free(next); return net_fetch_raw(url, NULL, r); }
-    char *query = next + URL_MAX, *rep = next + URL_MAX * 2;
-    snprintf(query, URL_MAX, "%.*s", (int)strcspn(q + 3, "&"), q + 3);
-    rep[0] = 0;
-    int64_t end = esp_timer_get_time() + BUDGET_US;
-    int found = 0;
-    for (int i = -1; i < NHOSTS && !found && !cancel_load && esp_timer_get_time() < end; i++) {
-        const char *host = i < 0 ? settings.searx : HOSTS[i];       // your own host first
-        if (i >= 0 && !strcmp(host, settings.searx)) continue;
-        snprintf(next, URL_MAX, "%s%s", host, path);
-        found = attempt(next, r, rep, host, "JSON");
-        char *json = strstr(next, "&format=json");
-        // net.c already retries as HTML after a 403 or 429: r->url then has no format=json
-        if (!found && !cancel_load && json && strstr(r->url, "&format=json")) {
-            memmove(json, json + 12, strlen(json + 12) + 1);
-            found = attempt(next, r, rep, host, "HTML");
-        }
-    }
-    int ok = found ? 1 : cancel_load ? 0 : fallback(query, r, rep);
-    if (cancel_load && !found) strcpy(r->error, "cancelled");
-    free(next);
+    out = NULL;
+    ok = 1;
+done:
+    net_timeout_ms = 0;
+    free(out);
+    free(grid);
+    free(rep);
     return ok;
 }
 
@@ -197,15 +185,19 @@ static int commons(const char *url, const char *post, net_resp_t *r) {
 }
 
 int imgsearch_fetch(const char *url, const char *post, net_resp_t *r) {
-    if (!strncmp(url, FB_URL, strlen(FB_URL))) {        // reload of the fallback page
-        char *u = heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM);
-        if (!u) return 0;
-        snprintf(u, URL_MAX, "%s/search?q=%s" SEARX_ARGS, settings.searx, url + strlen(FB_URL));
-        int ok = searx(u, r);
-        free(u);
-        return ok;
+    // The fallback page (and its reload), the SearXNG engine and the Openverse engine share one search
+    if (!strncmp(url, FB_URL, strlen(FB_URL)) || strstr(url, "api.openverse.org/v1/images/?q=") ||
+        (strstr(url, "/search?") && strstr(url, "categories=images"))) {
+        const char *q = strstr(url, "?q=");
+        char *words = q ? heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM) : NULL;
+        if (words) {
+            snprintf(words, URL_MAX, "%.*s", (int)strcspn(q + 3, "&"), q + 3);
+            memset(r, 0, sizeof(*r));
+            int ok = search(words, r);
+            free(words);
+            return ok;
+        }
     }
-    if (strstr(url, "/search?") && strstr(url, "categories=images")) return searx(url, r);
     if (strstr(url, "commons.wikimedia.org/w/api.php")) return commons(url, post, r);
     return net_fetch_raw(url, post, r);
 }

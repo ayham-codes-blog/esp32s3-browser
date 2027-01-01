@@ -9,5 +9,6 @@ void audio_init(void);                              // call once, after storage_
 void audio_play(const char *src, const char *title, const char *referer);
 void audio_pause_toggle(void);
 void audio_stop(void);
+void audio_test_tone(void);                         // 1 s beep: checks amp and wiring without a network
 void audio_set_volume(int percent);                 // 0..100
 void audio_status(au_status_t *out);

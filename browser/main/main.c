@@ -86,6 +86,8 @@ static RTC_NOINIT_ATTR uint32_t crumb;
 
 // otadata is the only thing written; no NVS
 static void exit_to_menu(void) {
+    audio_stop();
+    vTaskDelay(pdMS_TO_TICKS(100));
     crumb = 0;
     const esp_partition_t *menu = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
     if (menu) esp_ota_set_boot_partition(menu);
@@ -1160,11 +1162,11 @@ static void draw_bar(void) {
 }
 
 // Settings popover
-enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_VOL, P_PLAY, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
+enum { P_BRIGHT, P_THEME, P_SEARCH, P_ZOOM, P_VOL, P_PLAY, P_DIAG, P_WIFI, P_NEXT, P_SAVE, P_SEARX, P_MARKS, P_OFF, P_SETUP, P_EXIT, POP_ROWS };
 static const char *const ZOOM_NAME[ZOOM_STEPS] = { "0.5x", "1.0x", "1.5x", "2.0x", "2.5x" };
 #define POP_X 116
 #define POP_W 202
-#define ROW_H 13
+#define ROW_H 12
 #define POP_H (POP_ROWS * ROW_H + 20)
 
 static void draw_popover(void) {
@@ -1178,7 +1180,8 @@ static void draw_popover(void) {
     snprintf(rows[P_SEARCH], 34, "Search: %s", ENGINE_NAME[settings.engine]);
     snprintf(rows[P_ZOOM], 34, "Text zoom: %s  (Ctrl -/=)", ZOOM_NAME[settings.zoom]);
     snprintf(rows[P_VOL], 34, "Volume      [-] %3d%% [+]", settings.volume);
-    snprintf(rows[P_PLAY], 34, "[Play/Pause]      [Stop]");
+    snprintf(rows[P_PLAY], 34, "[Play/Pause]      [Stop/Beep]");
+    ps2_diag(rows[P_DIAG], 34);
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) snprintf(rows[P_WIFI], 34, "Wi-Fi: %.14s (%d dBm)", ssid_label((char *)ap.ssid), ap.rssi);
     else snprintf(rows[P_WIFI], 34, "Wi-Fi: not connected");
@@ -1483,6 +1486,7 @@ static void go_typed(void) {
 
 // ---------- tabs ----------
 static void switch_tab(int i) {
+    audio_stop();
     if (i < 0 || i >= TAB_MAX || !tabs[i].used || i == active) return;
     active = i;          // loads carry on in their own tabs
     menu_open = 0;
@@ -1512,6 +1516,7 @@ static void new_tab(void) {
 }
 
 static void close_tab(int i) {
+    audio_stop();
     if (i < 0 || i >= TAB_MAX || !tabs[i].used) return;
     stop(i);
     page_free(&tabs[i].page);
@@ -1852,7 +1857,14 @@ static void pop_action(int row, int dir) {
             settings.volume = settings.volume < 0 ? 0 : settings.volume > 100 ? 100 : settings.volume;
             audio_set_volume(settings.volume);
             break;
-        case P_PLAY: if (dir < 0) audio_pause_toggle(); else audio_stop(); return;
+        case P_PLAY: {
+            au_status_t a;
+            audio_status(&a);
+            if (dir < 0) audio_pause_toggle();
+            else if (a.state == AU_STOPPED || a.state == AU_ERROR) audio_test_tone();
+            else audio_stop();
+            return;
+        }
         case P_NEXT: show_popover(0); next_wifi(); return;
         case P_SAVE: show_popover(0); save_offline(); return;
         case P_SEARX:
@@ -1966,7 +1978,7 @@ static void on_key(const ps2_event_t *e) {
         case 0x3D: if (CONFIG_BROWSER_PROXY_PREFIX[0]) { proxy_on = !proxy_on; dirty |= D_BAR; } break;   // F4
         case 0x28: case 0x58: activate(TAB.focus); break;
         case 0x2A: go_back(-1); break;
-        case 0x29: TAB.focus = -1; dirty |= D_VIEW; break;
+        case 0x29: audio_stop(); TAB.focus = -1; dirty |= D_VIEW; break;
         case 0x52: scroll_by(-24); break;
         case 0x51: scroll_by(24); break;
         case 0x4B: scroll_by(-(VIEW_H - 24)); break;
@@ -2141,6 +2153,9 @@ static void browser_loop(void) {
         if (moved) move_pointer();          // once, after the queue is drained; later flushes include it
         if (moved) update_hover();
         audio_tick();
+        static int64_t diag_at;
+        if (popover && esp_timer_get_time() >= diag_at) { diag_at = esp_timer_get_time() + 300000; dirty |= D_VIEW; }
+        if (have_mouse != ps2_has(PS2_MOUSE)) { have_mouse = !have_mouse; move_pointer(); }
         if (dirty) redraw();
         if (popover) heartbeat(POP_X + POP_W - 30, BAR_H + POP_H - 16);
         vTaskDelay(LOOP_TICKS);

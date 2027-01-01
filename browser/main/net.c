@@ -35,6 +35,7 @@ typedef struct { char location[URL_MAX], type[64], encoding[16], host[64]; int c
 typedef struct { char origin[96]; esp_http_client_handle_t c; int once; } conn_t;
 
 volatile bool cancel_load;
+int net_timeout_ms;
 static cookie_t *jar;
 static unsigned jar_seq;
 static conn_t conn;                      // one live connection, so only one TLS session holds memory
@@ -273,7 +274,7 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
     snprintf(r->url, sizeof(r->url), "%s", url);
     char *cookies = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
     int ok = 0, retried = 0, waited = 0;
-    int64_t deadline = esp_timer_get_time() + (image ? IMAGE_MS : 60000) * 1000LL;
+    int64_t deadline = esp_timer_get_time() + (image ? IMAGE_MS : net_timeout_ms ? net_timeout_ms * 2 : 60000) * 1000LL;
     if (!cookies || !hdr) goto done;
 
     for (int hop = 0; hop < 8; hop++) {
@@ -297,7 +298,7 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
         if (!k) { strcpy(r->error, "bad URL"); break; }
         esp_http_client_handle_t c = k->c;
         esp_http_client_set_method(c, post_body ? HTTP_METHOD_POST : HTTP_METHOD_GET);
-        esp_http_client_set_timeout_ms(c, image ? IMAGE_MS : 15000);
+        esp_http_client_set_timeout_ms(c, image ? IMAGE_MS : net_timeout_ms ? net_timeout_ms : 15000);
         esp_http_client_set_header(c, "User-Agent", wiki ? UA_WIKI : UA_BROWSER);
         esp_http_client_set_header(c, "Accept", image ? "image/jpeg,image/png;q=0.9,*/*;q=0.1" :
             "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.9,image/png,image/jpeg,*/*;q=0.5");
@@ -337,7 +338,7 @@ static int request(const char *url, const char *post_body, net_resp_t *r, int im
             drop(k);
             int transient = err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_HTTP_EAGAIN || head == -ESP_ERR_HTTP_EAGAIN;
             // A POST is sent again only if the first attempt never connected
-            if (!retried && !cancel_load && (transient || reused) && (!post_body || err == ESP_ERR_HTTP_CONNECT)) {
+            if (!retried && !cancel_load && !net_timeout_ms && (transient || reused) && (!post_body || err == ESP_ERR_HTTP_CONNECT)) {
                 retried = 1;
                 vTaskDelay(pdMS_TO_TICKS(300));
                 if (image) deadline = esp_timer_get_time() + IMAGE_MS * 1000LL;
@@ -481,6 +482,47 @@ int net_fetch_raw(const char *url, const char *post_body, net_resp_t *r) {
     return request(url, post_body, r, 0, MAX_DOWNLOAD);
 }
 
+// ---------- blocked search engines ----------
+static int is_search(const char *u) {
+    return !strstr(u, "fmt=images") && (strstr(u, "duckduckgo.com/") || strstr(u, "google.com/search") ||
+                                        strstr(u, "frogfind.com/?q=") || strstr(u, "mojeek.com/search"));
+}
+static int blocked(int ok, const net_resp_t *r) {
+    if (!ok || !r->len || r->status == 202 || r->status == 403 || r->status == 429) return 1;
+    return strstr(r->body, "anomaly-modal") || strstr(r->body, "anomaly.js") || strstr(r->body, "challenge-form") ||
+           strstr(r->body, "g-recaptcha") || strstr(r->body, "/sorry/index") || strstr(r->body, "httpservice/retry/enablejs");
+}
+// Tries other engines with the same words and says so at the top of the page
+static int unblock(const char *url, net_resp_t *r, int ok) {
+    static const char *const ALT[] = { "http://frogfind.com/?q=%s", "https://www.mojeek.com/search?q=%s",
+        "https://www.google.com/search?gbv=1&q=%s",
+        "https://en.wikipedia.org/w/index.php?title=Special:Search&fulltext=1&ns0=1&search=%s" };
+    const char *q = strstr(url, "?q=");
+    if (!q) q = strstr(url, "&q=");
+    char *next = heap_caps_malloc(URL_MAX * 2, MALLOC_CAP_SPIRAM);
+    if (!q || !next) { free(next); return ok; }
+    char *words = next + URL_MAX;
+    snprintf(words, URL_MAX, "%.*s", (int)strcspn(q + 3, "&"), q + 3);
+    for (int i = 0; i < 4 && !cancel_load && blocked(ok, r); i++) {
+        if (ok) free(r->body);
+        snprintf(next, URL_MAX, ALT[i], words);
+        ok = request(next, NULL, r, 0, MAX_DOWNLOAD);
+        if (!blocked(ok, r)) {
+            static const char NOTE[] = "<p>First search engine was blocked; showing another.</p>";
+            char *body = heap_caps_malloc(r->len + sizeof(NOTE), MALLOC_CAP_SPIRAM);
+            if (body) {
+                memcpy(body, NOTE, sizeof(NOTE) - 1);
+                memcpy(body + sizeof(NOTE) - 1, r->body, r->len + 1);
+                free(r->body);
+                r->body = body;
+                r->len += sizeof(NOTE) - 1;
+            }
+        }
+    }
+    free(next);
+    return ok;
+}
+
 int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
     if (!strncmp(url, YT_URL, strlen(YT_URL))) {
         char *h = youtube_page(url);
@@ -501,6 +543,7 @@ int net_fetch(const char *url, const char *post_body, net_resp_t *r) {
         return 1;
     }
     int ok = imgsearch_fetch(url, post_body, r);
+    if (!post_body && is_search(url) && !cancel_load && blocked(ok, r)) ok = unblock(url, r, ok);
     if (ok) snprintf(doc_url, sizeof(doc_url), "%s", r->url);
     return ok;
 }

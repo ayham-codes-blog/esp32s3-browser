@@ -8,6 +8,7 @@
 #include "esp_aac_dec.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
@@ -108,7 +109,8 @@ static void output(const int16_t *s, int frames, int ch, int rate) {
             out[2 * i + 1] = (int16_t)(s[i * ch + (ch > 1)] * gain / 10000);
         }
         size_t wr;
-        i2s_channel_write(tx, out, n * 4, &wr, pdMS_TO_TICKS(500));
+        esp_err_t e = i2s_channel_write(tx, out, n * 4, &wr, pdMS_TO_TICKS(500));
+        if (e != ESP_OK) { char m[40]; snprintf(m, sizeof(m), "I2S write: %s", esp_err_to_name(e)); fail(m); quit = true; return; }
         s += n * ch;
         frames -= n;
         frames_out += n;
@@ -335,6 +337,14 @@ static void play_one(void) {
     else play_frames(have, in[0] == 0xFF && (in[1] & 0xF6) == 0xF0);
 }
 
+static void tone(void) {                              // 440 Hz square wave, quiet
+    int16_t *s = (int16_t *)pcm;
+    for (int block = 0; block < 86 && !quit; block++) {
+        for (int i = 0; i < 512; i++) s[i] = ((block * 512 + i) % 100) < 50 ? 8000 : -8000;
+        output(s, 512, 1, 44100);
+    }
+}
+
 static void run(void *arg) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -351,6 +361,7 @@ static void run(void *arg) {
         st.state = AU_BUFFERING;
         st.info[0] = 0;
         snprintf(st.title, sizeof(st.title), "%s", cur.title);
+        if (!strcmp(cur.src, "tone:")) { tone(); if (st.state != AU_ERROR) st.state = AU_STOPPED; continue; }
         if (xTaskCreate(reader, "au_read", 10240, NULL, 5, NULL) != pdPASS) { fail("out of memory"); continue; }
         play_one();
         bool stopped = quit;
@@ -362,7 +373,7 @@ static void run(void *arg) {
 }
 
 static void request(const char *src, const char *title, const char *referer) {
-    if (!player) return;
+    if (!player) { if (src) st.state = AU_ERROR; return; }    // st.info says why
     xSemaphoreTake(lock, portMAX_DELAY);
     pending.set = src != NULL;
     if (src) {
@@ -377,6 +388,7 @@ static void request(const char *src, const char *title, const char *referer) {
 
 void audio_play(const char *src, const char *title, const char *referer) { request(src, title, referer); }
 void audio_stop(void) { request(NULL, NULL, NULL); }
+void audio_test_tone(void) { request("tone:", "Test tone", NULL); }
 void audio_pause_toggle(void) { paused = !paused; }
 void audio_set_volume(int v) { st.volume = v < 0 ? 0 : v > 100 ? 100 : v; }
 void audio_status(au_status_t *out) { *out = st; }
@@ -396,10 +408,13 @@ void audio_init(void) {
     sizes = heap_caps_malloc(SAMPLES * sizeof(*sizes), MALLOC_CAP_SPIRAM);
     lock = xSemaphoreCreateMutex();
     reader_done = xSemaphoreCreateBinary();
-    if (!mem || !in || !pcm || !sizes || !lock || !reader_done) return;
-    if (i2s_new_channel(&chan, &tx, NULL) != ESP_OK || i2s_channel_init_std_mode(tx, &std) != ESP_OK) return;
-    i2s_channel_enable(tx);
+    if (!mem || !in || !pcm || !sizes || !lock || !reader_done) { snprintf(st.info, sizeof(st.info), "Audio: out of memory"); return; }
+    esp_err_t e = i2s_new_channel(&chan, &tx, NULL);
+    if (e == ESP_OK) e = i2s_channel_init_std_mode(tx, &std);
+    if (e == ESP_OK) e = i2s_channel_enable(tx);
+    if (e != ESP_OK) { snprintf(st.info, sizeof(st.info), "I2S init: %s", esp_err_to_name(e)); return; }
     st.rate = 44100;
     ring = xStreamBufferCreateStatic(RING, 1, mem, &ring_cb);
-    xTaskCreatePinnedToCore(run, "audio", 32768, NULL, 6, &player, 1);   // minimp3 needs ~16 KB
+    if (xTaskCreatePinnedToCoreWithCaps(run, "audio", 32768, NULL, 6, &player, 1, MALLOC_CAP_SPIRAM) != pdPASS)   // minimp3 needs ~16 KB
+        snprintf(st.info, sizeof(st.info), "Audio task failed");
 }

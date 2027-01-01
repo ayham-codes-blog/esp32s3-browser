@@ -9,9 +9,11 @@
 #include "storage.h"
 #include "youtube.h"
 
-static const char *const PIPED[] = { "https://pipedapi.kavin.rocks", "https://pipedapi.adminforge.de",
-                                     "https://api.piped.private.coffee" };
-static const char *const INVID[] = { "https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be" };
+// Public instances come and go and YouTube blocks many; your own host (piped: / invidious:) goes first
+static const char *const PIPED[] = { "https://api.piped.private.coffee", "https://pipedapi.kavin.rocks",
+                                     "https://pipedapi.adminforge.de" };
+static const char *const INVID[] = { "https://inv.thepixora.com", "https://inv.nadeko.net", "https://invidious.nerdvpn.de" };
+// report: one line per host that failed
 
 #define FMT_MAX 12
 #define OUT_MAX (32 * 1024)
@@ -20,11 +22,13 @@ static fmt_t *fmt;
 static int nfmt;
 static char fmt_id[16], fmt_title[96];
 
+static char report[900];
 static void add(char *o, const char *f, ...) {
+    size_t max = o == report ? sizeof(report) : OUT_MAX;
     size_t n = strlen(o);
     va_list ap;
     va_start(ap, f);
-    if (n < OUT_MAX - 1) vsnprintf(o + n, OUT_MAX - n, f, ap);
+    if (n < max - 1) vsnprintf(o + n, max - n, f, ap);
     va_end(ap);
 }
 static void text(char *o, const char *s) {
@@ -43,9 +47,8 @@ static long long num(const cJSON *o, const char *k) {          // Invidious send
     return cJSON_IsNumber(v) ? (long long)v->valuedouble : cJSON_IsString(v) ? atoll(v->valuestring) : 0;
 }
 
-// Tries your own host, then the built-in ones. need = the key a useful reply has.
-static cJSON *api(const char *own, const char *const *list, const char *path, const char *need,
-                  char *host, size_t hn, char *why, size_t wn) {
+// Tries your own host, then the built-in ones, briefly. need = the key a useful reply has.
+static cJSON *api(const char *own, const char *const *list, const char *path, const char *need, char *host, size_t hn) {
     net_resp_t *r = heap_caps_malloc(sizeof(*r), MALLOC_CAP_SPIRAM);
     char *url = heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM);
     cJSON *j = NULL;
@@ -54,12 +57,15 @@ static cJSON *api(const char *own, const char *const *list, const char *path, co
         if (!*h) continue;
         snprintf(url, URL_MAX, "%s%s", h, path);
         snprintf(host, hn, "%s", h);
-        if (!net_fetch_raw(url, NULL, r)) { snprintf(why, wn, "%s", r->error); continue; }
-        snprintf(why, wn, "HTTP %d", r->status);
+        net_timeout_ms = 6000;
+        int ok = net_fetch_raw(url, NULL, r);
+        net_timeout_ms = 0;
+        if (!ok) { add(report, "<br>%s: %s", h, r->error); continue; }
         if (r->status == 200) j = cJSON_Parse(r->body);
         free(r->body);
         cJSON *first = cJSON_IsArray(j) ? cJSON_GetArrayItem(j, 0) : j;
         if (j && !cJSON_GetObjectItem(first, need)) { cJSON_Delete(j); j = NULL; }
+        if (!j) add(report, "<br>%s: HTTP %d, no usable data", h, r->status);
     }
     free(r);
     free(url);
@@ -67,17 +73,17 @@ static cJSON *api(const char *own, const char *const *list, const char *path, co
 }
 
 static void search_page(char *o, const char *q) {
-    char path[640], host[128] = "", why[48] = "";
+    char path[640], host[128] = "";
     snprintf(path, sizeof(path), "/search?q=%s&filter=music_songs", q);
-    cJSON *j = api(settings.piped, PIPED, path, "items", host, sizeof(host), why, sizeof(why));
+    cJSON *j = api(settings.piped, PIPED, path, "items", host, sizeof(host));
     cJSON *list = cJSON_GetObjectItem(j, "items");
     if (!cJSON_GetArraySize(list)) {
         cJSON_Delete(j);
         snprintf(path, sizeof(path), "/api/v1/search?q=%s&type=video", q);
-        j = api(settings.invid, INVID, path, "videoId", host, sizeof(host), why, sizeof(why));
+        j = api(settings.invid, INVID, path, "videoId", host, sizeof(host));
         list = j;
     }
-    if (!j) { add(o, "<p>No host answered. Last: %s, %s</p>", host, why); return; }
+    if (!j) { add(o, "<p>No host worked:%s</p>", report); return; }
     add(o, "<p>Answered by %s</p><ul>", host);
     cJSON *it;
     cJSON_ArrayForEach(it, list) {
@@ -97,18 +103,18 @@ static int rank(const fmt_t *f) { return (!strcmp(f->codec, "m4a") ? 100000 : 0)
 static int cmp(const void *a, const void *b) { return rank(b) - rank(a); }
 
 static void formats_page(char *o, const char *id) {
-    char path[64], host[128] = "", why[48] = "";
+    char path[64], host[128] = "";
     if (!fmt) fmt = heap_caps_calloc(FMT_MAX, sizeof(*fmt), MALLOC_CAP_SPIRAM);
     if (!fmt) return;
     nfmt = 0;
     fmt_id[0] = 0;
     snprintf(path, sizeof(path), "/streams/%s", id);
-    cJSON *j = api(settings.piped, PIPED, path, "audioStreams", host, sizeof(host), why, sizeof(why));
+    cJSON *j = api(settings.piped, PIPED, path, "audioStreams", host, sizeof(host));
     cJSON *list = cJSON_GetObjectItem(j, "audioStreams");
     if (!cJSON_GetArraySize(list)) {
         cJSON_Delete(j);
         snprintf(path, sizeof(path), "/api/v1/videos/%s?local=true", id);    // proxied: URLs work from your IP
-        j = api(settings.invid, INVID, path, "adaptiveFormats", host, sizeof(host), why, sizeof(why));
+        j = api(settings.invid, INVID, path, "adaptiveFormats", host, sizeof(host));
         list = cJSON_GetObjectItem(j, "adaptiveFormats");
     }
     cJSON *it;
@@ -127,7 +133,7 @@ static void formats_page(char *o, const char *id) {
     qsort(fmt, nfmt, sizeof(*fmt), cmp);
     snprintf(fmt_title, sizeof(fmt_title), "%s", *str(j, "title") ? str(j, "title") : id);
     cJSON_Delete(j);
-    if (!nfmt) { add(o, "<p>No audio formats. Last: %s, %s</p>", host, why); return; }
+    if (!nfmt) { add(o, "<p>No audio formats.%s</p>", report); return; }
     snprintf(fmt_id, sizeof(fmt_id), "%s", id);
     add(o, "<h3>");
     text(o, fmt_title);
@@ -153,7 +159,7 @@ char *youtube_page(const char *url) {
     }
     char *o = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
     if (!o) return NULL;
-    o[0] = 0;
+    o[0] = report[0] = 0;
     add(o, "<title>YouTube audio</title>");
     const char *p = url + strlen(YT_URL);
     if (!strncmp(p, "s?q=", 4)) search_page(o, p + 4);
