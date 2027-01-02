@@ -1,4 +1,4 @@
-# browser/partitions.csv  (build-time reference; flash the table from tools/make_flash_files.py)
+# browser/partitions.csv  (build-time reference; mirrors the live table; do not flash it)
 # Name,           Type, SubType, Offset,   Size
 nvs,              data, nvs,     0x9000,   0x4000
 otadata,          data, ota,     0xd000,   0x2000
@@ -14,7 +14,6 @@ mediabox,         app,  ota_7,   0x650000, 0x130000
 xiaozhi-gemini,   app,  ota_8,   0x780000, 0x280000
 nvs_ps2,          data, nvs,     0xa00000, 0x10000
 ps2-ble,          app,  ota_9,   0xa10000, 0xa0000
-snes9x,           app,  ota_10,  0xab0000, 0x200000
-aviplayer,        app,  ota_11,  0xcb0000, 0x100000
-browser,          app,  ota_12,  0xdb0000, 0x200000
+aviplayer,        app,  ota_10,  0xab0000, 0x200000
+browser,          app,  ota_11,  0xcb0000, 0x200000
 nvs_apps,         data, nvs,     0xff0000, 0x10000
