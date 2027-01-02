@@ -27,6 +27,8 @@
 #include "audio.h"
 #include "youtube.h"
 #include "hub.h"
+#include "spectrum.h"
+#include "font.h"
 #include "url.h"
 #include "esp_http_server.h"
 #include "esp_netif.h"
@@ -34,9 +36,9 @@
 #include "lwip/sockets.h"
 
 #define BAR_H 32                                                // tab strip + toolbar
-#define VK_H  56                                                // on-screen keyboard
+#define VK_H  84                                                // on-screen keyboard
 #define VK_Y  (LCD_H - VK_H)
-#define VIEW_H (LCD_H - BAR_H - (vk_open ? VK_H : 0))
+#define VIEW_H (LCD_H - BAR_H - (vk_open ? VK_H : 0) - (spec_on ? SPEC_H : 0))
 #define BODY_MAX 4096
 #define LOOP_TICKS (pdMS_TO_TICKS(8) ? pdMS_TO_TICKS(8) : 1)   // one tick (10 ms) at the default 100 Hz
 #define WIFI_TX_POWER 40                                        // quarter-dBm units
@@ -46,8 +48,10 @@ static int mx = LCD_W / 2, my = LCD_H / 2, have_mouse, buttons;
 static int armed_buttons;                   // pressed on this screen, waiting for release
 static int press_x, press_y;                // where the left button went down
 static int reveal;                          // F1: show password characters
+static int spec_on, ar_mode, bar_all;
 static int vk_open, vk_shift, vk_sym;       // on-screen keyboard
-static char clip[URL_MAX];                  // clipboard, RAM only
+#define CLIP_MAX 16384
+static char *clip;                          // clipboard, UTF-8 in PSRAM
 static int64_t right_down;                  // when the right button went down
 
 static void show(void) { lcd_present(have_mouse ? mx : -1, my); }          // whole frame
@@ -169,14 +173,25 @@ static int line_edit(char *s, size_t cap, size_t *c, const ps2_event_t *e) {
     if (*c > n) *c = n;
     if (e->mods & (PS2_MOD_CTRL | PS2_MOD_ALT)) return 0;
     switch (e->hid) {
-        case 0x50: if (*c) (*c)--; return 1;                                   // Left
-        case 0x4F: if (*c < n) (*c)++; return 1;                               // Right
+        case 0x50: while (*c && ((unsigned char)s[--*c] & 0xC0) == 0x80) {} return 1;                                   // Left
+        case 0x4F: if (*c < n) do (*c)++; while (((unsigned char)s[*c] & 0xC0) == 0x80); return 1;                               // Right
         case 0x52: case 0x4A: *c = 0; return 1;                                // Up, Home
         case 0x51: case 0x4D: *c = n; return 1;                                // Down, End
         case 0x2A:                                                             // Backspace
-            if (*c) { memmove(s + *c - 1, s + *c, n - *c + 1); (*c)--; }
+            if (*c) {
+                size_t from = *c;
+                while (from && ((unsigned char)s[--from] & 0xC0) == 0x80) {}
+                memmove(s + from, s + *c, n - *c + 1);
+                *c = from;
+            }
             return 1;
-        case 0x4C: if (*c < n) memmove(s + *c, s + *c + 1, n - *c); return 1;  // Delete
+        case 0x4C:
+            if (*c < n) {
+                size_t to = *c + 1;
+                while (((unsigned char)s[to] & 0xC0) == 0x80) to++;
+                memmove(s + *c, s + to, n - to + 1);
+            }
+            return 1;  // Delete
         default: break;
     }
     if (!e->ch) return 0;
@@ -241,70 +256,117 @@ static int hotplug(void) {
 }
 
 // ---------- clipboard and on-screen keyboard ----------
-static void paste_into(char *dst, size_t cap, size_t *c) {
-    size_t n = strlen(dst), add = strlen(clip);
+// Inserts UTF-8 at the caret, never cutting a character in half
+static void insert_utf8(char *dst, size_t cap, size_t *c, const char *s) {
+    size_t n = strlen(dst), add = strlen(s);
     if (*c > n) *c = n;
-    if (n + add >= cap) add = cap - n - 1;
+    if (n + add >= cap) {
+        add = cap > n + 1 ? cap - n - 1 : 0;
+        while (add && ((unsigned char)s[add] & 0xC0) == 0x80) add--;
+    }
     memmove(dst + *c + add, dst + *c, n - *c + 1);
-    memcpy(dst + *c, clip, add);
+    memcpy(dst + *c, s, add);
     *c += add;
 }
 
-// Four rows of 14 px. Letter rows have ten 32 px cells.
+// Six rows of 14 px. Digit and letter rows have ten 32 px cells.
 static const char *const VK_ABC[3] = { "qwertyuiop", "asdfghjkl/", "zxcvbnm." };
-static const char *const VK_SYM[3] = { "1234567890", "-_:;()$&@?", "!,'\"#%=+" };
-static const struct { const char *label; int x, w; } VK_LAST[] = {
-    { "123", 0, 40 }, { "Copy", 40, 40 }, { "Paste", 80, 48 }, { "Space", 128, 88 },
-    { "Enter", 216, 56 }, { "Hide", 272, 48 } };
+static const char *const VK_SYM[3] = { "!@#$%^&*()", "-_:;=+[]{}", "?,'\"<>|~" };
+static const char *const VK_AR[2][3][10] = {
+    { { "ض", "ص", "ث", "ق", "ف", "غ", "ع", "ه", "خ", "ح" }, { "ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م", "ك" },
+      { "ج", "د", "ر", "ز", "و", "ة", "ى", "ط" } },
+    { { "أ", "إ", "آ", "ء", "ئ", "ؤ", "ذ", "ظ", "لا", "؟" }, { "ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م", "ك" },
+      { "ج", "د", "ر", "ز", "و", "ة", "ى", "ط" } } };
+static const char *const VK_FN[] = { "123", "EN/AR", "Copy", "Paste", "Space", "Enter", "Hide" };
+static const int VK_FN_X[] = { 0, 36, 84, 124, 172, 228, 280, 320 };
+static const char *const VK_NAV[] = { "<", "^", "v", ">", "Home", "End", "Bksp" };
+static const uint8_t VK_NAV_HID[] = { 0x50, 0x52, 0x51, 0x4F, 0x4A, 0x4D, 0x2A };
+static const int VK_NAV_X[] = { 0, 40, 80, 120, 160, 208, 256, 320 };
 
-static void vk_cell(int x, int y, int w, const char *label, int n, int lit) {
+static void vk_cell(int x, int y, int w, const char *label, int lit) {
+    char shown[24];
+    text_visual(label, shown, sizeof(shown));
+    int n = (int)strlen(shown);
     lcd_fill(x + 1, y + 1, w - 2, 12, lit ? RGB565(0xF2, 0xB8, 0x4B) : RGB565(0x3A, 0x42, 0x4F));
-    lcd_text(x + (w - n * 6) / 2, y + 1, label, n, lit ? 0 : RGB565(0xE2, 0xE6, 0xEC), 1, 0);
+    lcd_text(x + (w - n * 6) / 2, y + 1, shown, n, lit ? 0 : RGB565(0xE2, 0xE6, 0xEC), 1, 0);
+}
+
+// The character(s) on letter key i of row r, or NULL
+static const char *vk_key(int r, int i, char *tmp) {
+    if (ar_mode && !vk_sym) return i < 10 ? VK_AR[vk_shift][r][i] : NULL;
+    const char *keys = vk_sym ? VK_SYM[r] : VK_ABC[r];
+    if (i >= (int)strlen(keys)) return NULL;
+    tmp[0] = vk_shift && !vk_sym ? (char)toupper((unsigned char)keys[i]) : keys[i];
+    tmp[1] = 0;
+    return tmp;
 }
 
 static void vk_draw(void) {
+    char tmp[2];
     lcd_fill(0, VK_Y, LCD_W, VK_H, RGB565(0x1E, 0x23, 0x2B));
-    for (int r = 0; r < 3; r++) {
-        const char *keys = vk_sym ? VK_SYM[r] : VK_ABC[r];
-        int first = r == 2;                             // row 3 starts after Shift
-        for (int i = 0; keys[i]; i++) {
-            char ch = vk_shift && !vk_sym ? (char)toupper((unsigned char)keys[i]) : keys[i];
-            vk_cell((i + first) * 32, VK_Y + r * 14, 32, &ch, 1, 0);
+    for (int i = 0; i < 10; i++) {
+        char d[2] = { (char)('0' + (i + 1) % 10), 0 };
+        vk_cell(i * 32, VK_Y, 32, d, 0);
+    }
+    for (int r = 0; r < 3; r++)
+        for (int i = 0; i < 10; i++) {
+            const char *k = vk_key(r, i, tmp);
+            if (k) vk_cell((i + (r == 2)) * 32, VK_Y + 14 + r * 14, 32, k, 0);     // row 3 starts after Shift
         }
-    }
-    vk_cell(0, VK_Y + 28, 32, "^", 1, vk_shift);
-    vk_cell(288, VK_Y + 28, 32, "<x", 2, 0);
-    for (int i = 0; i < 6; i++) {
-        const char *l = i == 0 && vk_sym ? "abc" : VK_LAST[i].label;
-        vk_cell(VK_LAST[i].x, VK_Y + 42, VK_LAST[i].w, l, (int)strlen(l), 0);
-    }
+    vk_cell(0, VK_Y + 42, 32, "^", vk_shift);
+    vk_cell(288, VK_Y + 42, 32, "<x", 0);
+    for (int i = 0; i < 7; i++)
+        vk_cell(VK_FN_X[i], VK_Y + 56, VK_FN_X[i + 1] - VK_FN_X[i], i == 0 && vk_sym ? "abc" : VK_FN[i], i == 1 && ar_mode);
+    for (int i = 0; i < 7; i++) vk_cell(VK_NAV_X[i], VK_Y + 70, VK_NAV_X[i + 1] - VK_NAV_X[i], VK_NAV[i], 0);
 }
+
+static int insert_text(const char *s);
 
 // A left click on the keyboard: 1 = *e is the key it stands for, 2 = used up, 0 = not on the keyboard
 static int vk_click(ps2_event_t *e) {
     if (!vk_open || my < VK_Y || press_y < VK_Y) return 0;
-    int r = (my - VK_Y) / 14, i = mx / 32;
+    int r = (my - VK_Y) / 14, i = mx / 32, k = 0;
+    char tmp[2];
     memset(e, 0, sizeof(*e));
     e->type = PS2_EV_KEY;
-    if (r < 3) {
-        const char *keys = vk_sym ? VK_SYM[r] : VK_ABC[r];
-        if (r == 2 && i == 0) { vk_shift = !vk_shift; return 2; }
-        if (r == 2 && i == 9) { e->hid = 0x2A; return 1; }
-        if (r == 2) i--;
-        if (i >= (int)strlen(keys)) return 2;
-        e->ch = vk_shift && !vk_sym ? (char)toupper((unsigned char)keys[i]) : keys[i];
+    if (r == 0) { e->ch = (char)('0' + (i + 1) % 10); return 1; }
+    if (r <= 3) {
+        if (r == 3 && i == 0) { vk_shift = !vk_shift; return 2; }
+        if (r == 3 && i == 9) { e->hid = 0x2A; return 1; }
+        if (r == 3) i--;
+        const char *s = vk_key(r - 1, i, tmp);
+        if (!s) return 2;
+
         vk_shift = 0;
+        if ((unsigned char)s[0] >= 0x80) {              // Arabic goes in as UTF-8
+            insert_text(s);
+            return 2;
+        }
+        e->ch = s[0];
         return 1;
     }
-    int k = 0;
-    while (k < 5 && mx >= VK_LAST[k].x + VK_LAST[k].w) k++;
-    if (k == 0) { vk_sym = !vk_sym; return 2; }
-    if (k == 1 || k == 2) { e->hid = k == 1 ? 0x06 : 0x19; e->mods = PS2_MOD_CTRL; }
-    else if (k == 3) e->ch = ' ';
-    else if (k == 4) e->hid = 0x28;
-    else { vk_open = 0; return 2; }
+    if (r == 4) {
+        while (k < 6 && mx >= VK_FN_X[k + 1]) k++;
+        if (k == 0) { vk_sym = !vk_sym; return 2; }
+        if (k == 1) { ar_mode = !ar_mode; vk_sym = 0; return 2; }
+        if (k == 2 || k == 3) { e->hid = k == 2 ? 0x06 : 0x19; e->mods = PS2_MOD_CTRL; }
+        else if (k == 4) e->ch = ' ';
+        else if (k == 5) e->hid = 0x28;
+        else { vk_open = 0; return 2; }
+        return 1;
+    }
+    while (k < 6 && mx >= VK_NAV_X[k + 1]) k++;
+    e->hid = VK_NAV_HID[k];
     return 1;
 }
+
+// Arabic 101 layout by key position (USB usage, as ps2.h reports it): normal, shifted
+static const struct { uint8_t hid; const char *n, *s; } AR_KEYS[] = {
+    {0x14,"ض","َ"}, {0x1A,"ص","ً"}, {0x08,"ث","ُ"}, {0x15,"ق","ٌ"}, {0x17,"ف","لإ"}, {0x1C,"غ","إ"}, {0x18,"ع","‘"},
+    {0x0C,"ه","÷"}, {0x12,"خ","×"}, {0x13,"ح","؛"}, {0x2F,"ج","<"}, {0x30,"د",">"}, {0x04,"ش","ِ"}, {0x16,"س","ٍ"},
+    {0x07,"ي","]"}, {0x09,"ب","["}, {0x0A,"ل","لأ"}, {0x0B,"ا","أ"}, {0x0D,"ت","ـ"}, {0x0E,"ن","،"}, {0x0F,"م","/"},
+    {0x33,"ك",":"}, {0x34,"ط","\""}, {0x1D,"ئ","~"}, {0x1B,"ء","ْ"}, {0x06,"ؤ","}"}, {0x19,"ر","{"}, {0x05,"لا","لآ"},
+    {0x11,"ى","آ"}, {0x10,"ة","’"}, {0x36,"و",","}, {0x37,"ز","."}, {0x38,"ظ","؟"}, {0x35,"ذ","ّ"} };
 
 // ---------- Wi-Fi Setup: temporary WPA2 AP + captive portal ----------
 #define AP_NAME "ESP32-Browser-Setup"
@@ -819,9 +881,9 @@ static void wifi_login(int from_browser) {
                 else if (repaint_key(&e)) repaint();
                 else if (e.hid == 0x29 && vk_open) vk_open = 0;
                 else if (e.hid == 0x29 && from_browser) { auto_connect(nets, n); break; }   // Esc: rejoin and go back
-                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_PASS) paste_into(pass, sizeof(pass), &pass_c);
-                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_SSID) paste_into(ssid, sizeof(ssid), &ssid_c);
-                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x06) { if (f == F_SSID) snprintf(clip, sizeof(clip), "%s", ssid); }
+                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_PASS) insert_utf8(pass, sizeof(pass), &pass_c, clip);
+                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x19 && f == F_SSID) insert_utf8(ssid, sizeof(ssid), &ssid_c, clip);
+                else if ((e.mods & PS2_MOD_CTRL) && e.hid == 0x06) { if (f == F_SSID) snprintf(clip, CLIP_MAX, "%s", ssid); }
                 else if (e.hid == 0x3B) tablet = 1;                       // F2
                 else if (e.hid == 0x3E) { rescan = 1; note = ""; }        // F5
                 else if (e.hid == 0x3A) reveal = !reveal;                 // F1
@@ -1054,6 +1116,68 @@ static int thumb(int *y, int *h) {
     return 1;
 }
 
+// Page text selection: (item, character) of both ends
+static struct { int on, a, ac, b, bc; const item_t *items; } sel;
+static int sel_live(void) { return sel.on && sel.items == TAB.page.items && sel.a < TAB.page.nitems && sel.b < TAB.page.nitems; }
+static void sel_range(int *a, int *ac, int *b, int *bc) {
+    int flip = sel.a > sel.b || (sel.a == sel.b && sel.ac > sel.bc);
+    *a = flip ? sel.b : sel.a; *ac = flip ? sel.bc : sel.ac;
+    *b = flip ? sel.a : sel.b; *bc = flip ? sel.ac : sel.bc;
+}
+static int has_arabic(const item_t *it) {
+    for (int i = 0; i < it->len; i++) if ((unsigned char)it->text[i] >= 0x80) return 1;
+    return 0;
+}
+// Which text item and character is at the pointer (the last one above it otherwise)
+static int sel_at(int x, int y, int *ch) {
+    int best = -1;
+    for (int i = 0; i < TAB.page.nitems; i++) {
+        const item_t *it = &TAB.page.items[i];
+        if (it->kind != IT_TEXT || !it->len) continue;
+        int top = it->y - TAB.scroll + BAR_H;
+        if (y >= top && y < top + it->h && x < it->x + it->w) {
+            *ch = x <= it->x ? 0 : (x - it->x) * it->len / (it->w ? it->w : 1);
+            return i;
+        }
+        if (top <= y) best = i;
+    }
+    if (best >= 0) *ch = TAB.page.items[best].len;
+    return best;
+}
+static void utf8_put(char *o, size_t *n, unsigned cp) {
+    if (*n + 4 >= CLIP_MAX) return;
+    if (cp < 0x80) o[(*n)++] = (char)cp;
+    else { o[(*n)++] = (char)(0xC0 | cp >> 6); o[(*n)++] = (char)(0x80 | (cp & 0x3F)); }
+}
+// Glyph codes in screen order back to letters in reading order
+static void glyphs_to_utf8(const char *g, int len, char *o, size_t *n) {
+    static const uint16_t ALEF[] = { 0x622, 0x623, 0x625, 0x627 }, PUNCT[] = { 0x60C, 0x61B, 0x61F };
+    for (int i = len - 1; i >= 0; i--) {
+        unsigned c = (unsigned char)g[i];
+        if (c >= AR_PUNCT) utf8_put(o, n, PUNCT[(c - AR_PUNCT) % 3]);
+        else if (c >= AR_LAMALEF) { utf8_put(o, n, 0x644); utf8_put(o, n, ALEF[(c - AR_LAMALEF) / 2 % 4]); }
+        else if (c >= 0x80) {
+            for (unsigned cp = 0x621; cp <= 0x64A; cp++)
+                if (AR_LETTER[cp - 0x621][1] && c >= AR_LETTER[cp - 0x621][0] &&
+                    c < (unsigned)AR_LETTER[cp - 0x621][0] + AR_LETTER[cp - 0x621][1]) { utf8_put(o, n, cp); break; }
+        } else utf8_put(o, n, c);
+    }
+}
+static void copy_selection(void) {
+    int a, ac, b, bc, last_y = -1;
+    sel_range(&a, &ac, &b, &bc);
+    size_t n = 0;
+    for (int i = a; i <= b; i++) {
+        const item_t *it = &TAB.page.items[i];
+        if (it->kind != IT_TEXT) continue;
+        if (last_y >= 0) utf8_put(clip, &n, it->y != last_y ? '\n' : ' ');
+        last_y = it->y;
+        if (has_arabic(it)) { glyphs_to_utf8(it->text, it->len, clip, &n); continue; }    // whole word
+        int from = i == a ? ac : 0, to = i == b ? bc : it->len;
+        for (int k = from; k < to && k < it->len; k++) utf8_put(clip, &n, (unsigned char)it->text[k]);
+    }
+    clip[n] = 0;
+}
 static void draw_view(void) {
     const page_t *p = &TAB.page;
     const theme_t *t = theme();
@@ -1075,6 +1199,13 @@ static void draw_view(void) {
             uint16_t fg = text_fg(it->fg);
             if (it->link >= 0) fg = lit ? t->focus : t->link;
             if (lit && it->link >= 0) lcd_fill(it->x, y, it->w, it->h, t->card);
+            int sa, sac, sb, sbc;
+            if (sel_live() && (sel_range(&sa, &sac, &sb, &sbc), i >= sa && i <= sb)) {
+                int whole = has_arabic(it), from = i == sa && !whole ? sac : 0, to = i == sb && !whole ? sbc : it->len;
+                if (to > it->len) to = it->len;
+                if (it->len && to > from)
+                    lcd_fill(it->x + it->w * from / it->len, y, it->w * (to - from) / it->len, it->h, RGB565(90, 140, 230));
+            }
             int up = it->style & ST_ZOOM ? (it->scale > 1 ? it->scale : 0) : 2 * it->scale;         // tight lines
             lcd_text(it->x, y - up, it->text, it->len, fg, it->scale, it->style);
         }
@@ -1096,17 +1227,19 @@ static void draw_tabs(void) {
     lcd_clip(0, TAB_H);
     lcd_fill(0, 0, LCD_W, TAB_H, t->card);
     for (int i = 0; i < TAB_MAX; i++) {
-        int x = i * 74;
+        int x = i * 66;
         if (!tabs[i].used) continue;
-        lcd_fill(x + 1, 1, 72, TAB_H - 1, i == active ? page_bg(0xFFFF) : t->edge);
+        lcd_fill(x + 1, 1, 64, TAB_H - 1, i == active ? page_bg(0xFFFF) : t->edge);
         char num[2] = { (char)('1' + i), 0 };
         lcd_text(x + 4, 1, num, 1, i == active || pend[i].on ? t->focus : t->text, 1, ST_BOLD);
         const char *title = pend[i].on ? "Loading" : tabs[i].page.title[0] ? tabs[i].page.title : "New tab";
         char shown[64];
         text_visual(title, shown, sizeof(shown));
-        lcd_text(x + 13, 1, shown, 8, t->text, 1, 0);
-        lcd_text(x + 64, 1, "x", 1, t->text, 1, 0);
+        lcd_text(x + 13, 1, shown, 7, t->text, 1, 0);
+        lcd_text(x + 56, 1, "x", 1, t->text, 1, 0);
     }
+    lcd_fill(264, 1, 32, TAB_H - 1, t->focus);
+    lcd_text(265, 1, "Radio", 5, 0, 1, ST_BOLD);
     lcd_text(304, 1, "+", 1, t->text, 1, ST_BOLD);
 }
 
@@ -1130,6 +1263,7 @@ static void tool_box(int x, int icon, uint16_t fg) {
             if (ICONS[icon][y] & (0x100 >> b)) lcd_fill(x + 5 + b, TAB_H + 4 + y, 1, 1, fg);
 }
 
+static int bar_from;                        // first shown glyph while editing
 static void draw_bar(void) {
     const theme_t *t = theme();
     int loading = pend[active].on;
@@ -1141,6 +1275,7 @@ static void draw_bar(void) {
     lcd_fill(65, TAB_H + 1, 167, TOOL_H - 2, page_bg(0xFFFF));
     lcd_frame(65, TAB_H + 1, 167, TOOL_H - 2, editing_bar ? t->focus : t->edge);
     char load[64];
+    static char shown[URL_MAX], head[URL_MAX];
     int images = settings.engine >= 4 && settings.engine < ENGINE_YOUTUBE;
     const char *url = TAB.url[0] && strncmp(TAB.url, "about:", 6) ? TAB.url : images ? "Search images or URL" : "Search or URL";
     const char *s = editing_bar ? bar : status[0] ? status : url;
@@ -1149,10 +1284,24 @@ static void draw_bar(void) {
         snprintf(load, sizeof(load), "Loading %.50s", h ? h + 3 : pend[active].url);
         s = load;
     }
-    int room = 23;
-    int from = editing_bar && (int)bar_c > room - 1 ? (int)bar_c - room + 1 : 0;
-    lcd_text(68, TAB_H + 3, s + from, room, editing_bar || !loading ? t->text : t->focus, 1, 0);
-    if (editing_bar) lcd_fill(68 + ((int)bar_c - from) * 6, TAB_H + 4, 1, 10, t->focus);
+    text_visual(s, shown, sizeof(shown));                // Arabic: shaped and in screen order
+    int room = editing_bar ? 22 : 23, len = (int)strlen(shown), caret = 0;
+    bar_from = 0;
+    if (editing_bar) {
+        char keep = bar[bar_c];
+        bar[bar_c] = 0;
+        text_visual(bar, head, sizeof(head));
+        bar[bar_c] = keep;
+        caret = (int)strlen(head);
+        if ((unsigned char)bar[0] >= 0xD8 && (unsigned char)bar[0] <= 0xDB) caret = len > caret ? len - caret : 0;
+        if (caret > room - 1) bar_from = caret - room + 1;
+        if (bar_all) lcd_fill(68, TAB_H + 3, (len < room ? len : room) * 6, 12, t->focus);
+    }
+    lcd_text(68, TAB_H + 3, shown + (bar_from < len ? bar_from : len), room, editing_bar || !loading ? t->text : t->focus, 1, 0);
+    if (editing_bar) {
+        lcd_fill(68 + (caret - bar_from) * 6, TAB_H + 4, 1, 10, t->focus);
+        lcd_text(204, TAB_H + 3, "x", 1, t->focus, 1, ST_BOLD);             // clear
+    }
     lcd_fill(214, TAB_H + 3, 16, TOOL_H - 6, images ? t->focus : t->edge);      // web / image switcher
     lcd_text(219, TAB_H + 3, images ? "I" : "W", 1, images ? 0 : t->text, 1, ST_BOLD);
     tool_box(234, IC_KBD, vk_open ? t->focus : t->text);
@@ -1208,9 +1357,9 @@ static void draw_popover(void) {
     draw_tick(POP_X + POP_W - 30, BAR_H + POP_H - 13);
 }
 
-enum { M_NEWTAB, M_OPEN, M_IMAGE, M_COPY, M_RELOAD, M_BACK, M_SAVEPAGE };
-static const char *const MENU_NAME[] = { "Open in new tab", "Open", "Download image", "Copy link", "Reload", "Back", "Save page" };
-static int menu_rows[6], menu_n;
+enum { M_NEWTAB, M_OPEN, M_IMAGE, M_COPY, M_RELOAD, M_BACK, M_SAVEPAGE, M_COPYSEL, M_PASTE };
+static const char *const MENU_NAME[] = { "Open in new tab", "Open", "Download image", "Copy link", "Reload", "Back", "Save page", "Copy", "Paste" };
+static int menu_rows[9], menu_n;
 static char menu_img[URL_MAX];
 #define MENU_W 100
 #define MENU_H (menu_n * 14 + 2)
@@ -1229,6 +1378,8 @@ static void redraw(void) {
     if (d & D_BAR) { draw_bar(); lcd_flush_rect(0, TAB_H, LCD_W, TOOL_H); }
     if (d & D_VIEW) {
         draw_view();
+        if (spec_on) spectrum_draw(BAR_H + VIEW_H);
+        lcd_clip(BAR_H, LCD_H);
         if (popover) draw_popover();
         if (menu_open) draw_menu();
         if (vk_open) { lcd_clip(VK_Y, LCD_H); vk_draw(); }
@@ -1728,7 +1879,7 @@ static void follow(const char *link) {
     }
     if (!strncmp(link, COPY_URL, strlen(COPY_URL))) {
         if (preview_image(img, sizeof(img))) {
-            snprintf(clip, sizeof(clip), "%s", img);
+            snprintf(clip, CLIP_MAX, "%s", img);
             snprintf(status, sizeof(status), "Image URL copied");
             dirty |= D_BAR;
         }
@@ -1940,7 +2091,17 @@ static void toggle_bookmark(void) {
 }
 
 // ---------- input ----------
-static void focus_bar(void) { show_popover(0); editing_bar = 1; editing_searx = 0; bar[0] = 0; bar_c = 0; dirty |= D_BAR; }
+static void focus_bar(void) {
+    show_popover(0);
+    if (!editing_bar) {                                  // keep the address so it can be edited
+        snprintf(bar, sizeof(bar), "%s", strncmp(TAB.url, "about:", 6) ? TAB.url : "");
+        bar_c = strlen(bar);
+        bar_all = 0;
+    }
+    editing_bar = 1;
+    editing_searx = 0;
+    dirty |= D_BAR;
+}
 
 // The focused text control, or NULL
 static ctrl_t *text_field(void) {
@@ -1952,22 +2113,32 @@ static ctrl_t *text_field(void) {
 }
 
 static void copy(void) {
+    if (sel_live() && !editing_bar) { copy_selection(); return; }
     const ctrl_t *k = text_field();
     const char *s = TAB.url;
     if (editing_bar && bar[0]) s = bar;
     else if (k) s = k->type == C_PASSWORD ? NULL : k->value;
     else if (TAB.focus >= 0 && TAB.focus < TAB.page.nitems && TAB.page.items[TAB.focus].link >= 0)
         s = TAB.page.links[TAB.page.items[TAB.focus].link];
-    if (s) snprintf(clip, sizeof(clip), "%s", s);
+    if (s) snprintf(clip, CLIP_MAX, "%s", s);
 }
 
 static void paste(void) {
-    ctrl_t *k = text_field();
-    if (editing_bar) paste_into(bar, sizeof(bar), &bar_c);
-    else if (k) { sync_caret(k); paste_into(k->value, VALUE_MAX, &field_c); }
-    dirty |= D_BAR | D_VIEW;
+    if (insert_text(clip)) return;
 }
 
+static void on_key(const ps2_event_t *e);
+// UTF-8 into the URL bar or the focused text field
+static int insert_text(const char *s) {
+    ctrl_t *k = text_field();
+    if (editing_bar) {
+        if (bar_all) { bar[0] = 0; bar_c = 0; bar_all = 0; }
+        insert_utf8(bar, sizeof(bar), &bar_c, s);
+    } else if (k) { sync_caret(k); insert_utf8(k->value, VALUE_MAX, &field_c, s); }
+    else return 0;
+    dirty |= D_BAR | D_VIEW;
+    return 1;
+}
 static void on_key(const ps2_event_t *e) {
     int ctrl = e->mods & PS2_MOD_CTRL, back_tab = (e->mods & PS2_MOD_SHIFT) != 0;
     if (status[0]) { status[0] = 0; dirty |= D_BAR; }
@@ -2001,8 +2172,26 @@ static void on_key(const ps2_event_t *e) {
     if (ctrl && e->hid == 0x19) { paste(); return; }                       // Ctrl+V
     if (e->hid == 0x29 && vk_open) { vk_open = 0; dirty |= D_BAR | D_VIEW; return; }
     if (e->hid == 0x29 && pend[active].on) { stop(active); return; }
+    if (ctrl && e->hid == 0x1B) {                                          // Ctrl+X
+        ctrl_t *k = text_field();
+        if (editing_bar) { copy(); bar[0] = 0; bar_c = 0; bar_all = 0; }
+        else if (k && k->type != C_PASSWORD) { copy(); k->value[0] = 0; field_c = 0; }
+        dirty |= D_BAR | D_VIEW;
+        return;
+    }
+    if (ar_mode && e->ch && !(e->mods & (PS2_MOD_CTRL | PS2_MOD_ALT)) && (editing_bar || text_field()))
+        for (size_t i = 0; i < sizeof(AR_KEYS) / sizeof(AR_KEYS[0]); i++)
+            if (AR_KEYS[i].hid == e->hid && insert_text(e->mods & PS2_MOD_SHIFT ? AR_KEYS[i].s : AR_KEYS[i].n)) return;
     if (editing_bar) {
         dirty |= D_BAR;
+        if (ctrl && e->hid == 0x04) { bar_all = 1; return; }               // Ctrl+A
+        if (bar_all && (e->hid == 0x2A || e->hid == 0x4C || (e->ch && !ctrl))) {
+            bar[0] = 0;
+            bar_c = 0;
+            bar_all = 0;
+            if (!e->ch) return;
+        }
+        if (e->hid != 0x28) bar_all = 0;
         if (e->hid == 0x28 || e->hid == 0x58) go_typed();
         else if (e->hid == 0x29) editing_bar = 0;
         else if (e->hid == 0x2B) { editing_bar = 0; next_focus(back_tab ? -1 : 1); }
@@ -2052,8 +2241,18 @@ static void set_keyboard(int on) {
 
 // Right button held at least 30 ms
 static void open_menu(void) {
-    if (my < BAR_H || my >= BAR_H + VIEW_H || popover) return;
     menu_link[0] = menu_img[0] = 0;
+    if (!popover && hit(64, TAB_H, 148, TOOL_H)) {       // the address bar
+        menu_n = 0;
+        menu_rows[menu_n++] = M_COPYSEL;
+        menu_rows[menu_n++] = M_PASTE;
+        menu_x = mx;
+        menu_y = BAR_H;
+        menu_open = 1;
+        dirty |= D_VIEW;
+        return;
+    }
+    if (my < BAR_H || my >= BAR_H + VIEW_H || popover) return;
     for (int i = TAB.page.nitems - 1; i >= 0; i--) {
         const item_t *it = &TAB.page.items[i];
         int y = it->y - TAB.scroll + BAR_H;
@@ -2079,6 +2278,8 @@ static void open_menu(void) {
         menu_rows[menu_n++] = M_RELOAD;
         menu_rows[menu_n++] = M_SAVEPAGE;
     }
+    if (sel_live()) menu_rows[menu_n++] = M_COPYSEL;
+    if (editing_bar || text_field()) menu_rows[menu_n++] = M_PASTE;
     menu_x = mx > LCD_W - MENU_W ? LCD_W - MENU_W : mx;
     menu_y = my > BAR_H + VIEW_H - MENU_H ? BAR_H + VIEW_H - MENU_H : my;
     menu_open = 1;
@@ -2105,10 +2306,12 @@ static void menu_click(void) {
             if (!storage_ready()) note("No SD card");
             else note(download_image(menu_img, strstr(TAB.url, ".invalid/") ? NULL : TAB.url) ? "Saving image..." : "Download busy");
             return;
-        case M_COPY: snprintf(clip, sizeof(clip), "%s", TAB.url); return;
+        case M_COPY: snprintf(clip, CLIP_MAX, "%s", TAB.url); return;
         case M_RELOAD: reload(); return;
         case M_BACK: go_back(-1); return;
         case M_SAVEPAGE: save_offline(); return;
+        case M_COPYSEL: copy(); return;
+        case M_PASTE: paste(); return;
     }
 }
 
@@ -2136,9 +2339,10 @@ static void click(void) {
         if (hit(298, TAB_H, 22, TOOL_H)) return;
     }
     if (hit(0, 0, LCD_W, TAB_H)) {
-        int i = mx / 74;
-        if (i < TAB_MAX && tabs[i].used) { if (mx % 74 >= 60) close_tab(i); else switch_tab(i); }
-        else if (mx >= 296) new_tab();
+        int i = mx / 66;
+        if (mx >= 296) new_tab();
+        else if (mx >= 264) navigate(HUB_URL "v2?l=0", NULL, NAV_PUSH, 0);
+        else if (i < TAB_MAX && tabs[i].used) { if (mx % 66 >= 52) close_tab(i); else switch_tab(i); }
         return;
     }
     if (hit(0, TAB_H, LCD_W, TOOL_H)) {
@@ -2146,7 +2350,18 @@ static void click(void) {
         else if (hit(21, TAB_H, 21, TOOL_H)) go_back(1);
         else if (hit(42, TAB_H, 22, TOOL_H)) { if (pend[active].on) stop(active); else reload(); }
         else if (hit(212, TAB_H, 21, TOOL_H)) cycle_engine(1);
-        else if (hit(64, TAB_H, 148, TOOL_H)) { focus_bar(); set_keyboard(1); }
+        else if (editing_bar && hit(201, TAB_H, 12, TOOL_H)) { bar[0] = 0; bar_c = 0; bar_all = 0; dirty |= D_BAR; }
+        else if (hit(64, TAB_H, 148, TOOL_H)) {
+            if (editing_bar) {                           // a second click places the caret
+                int want = bar_from + (mx - 65) / 6;
+                size_t at = 0;
+                while (bar[at] && want-- > 0) do at++; while (((unsigned char)bar[at] & 0xC0) == 0x80);
+                bar_c = at;
+                bar_all = 0;
+                dirty |= D_BAR;
+            } else focus_bar();
+            set_keyboard(1);
+        }
         else if (hit(233, TAB_H, 22, TOOL_H)) set_keyboard(!vk_open);
         else if (hit(255, TAB_H, 22, TOOL_H)) toggle_bookmark();
         else if (hit(277, TAB_H, 21, TOOL_H)) navigate("about:history", NULL, NAV_PUSH, 0);
@@ -2195,7 +2410,7 @@ static void wifi_menu(void) {
 
 // Middle click only closes a tab; anywhere else it does nothing
 static void middle_click(void) {
-    int i = mx / 74;
+    int i = mx / 66;
     if (my < TAB_H && i < TAB_MAX && tabs[i].used) close_tab(i);
 }
 
@@ -2203,6 +2418,8 @@ static void browser_loop(void) {
     static load_result_t result;
     active = 0;
     popover = 0;
+    clip = heap_caps_calloc(1, CLIP_MAX, MALLOC_CAP_SPIRAM);
+    if (!clip) { ok_or_show("Clipboard memory", ESP_ERR_NO_MEM); exit_to_menu(); }
     new_tab();
     if (!tabs[0].used) { ok_or_show("Tab memory", ESP_ERR_NO_MEM); exit_to_menu(); }
     for (;;) {
@@ -2221,7 +2438,28 @@ static void browser_loop(void) {
             if (!(was & 1) && (buttons & 1)) sb_press();
             if (sb_grab >= 0 && (e.dx || e.dy)) sb_drag();
             if (sb_grab >= 0 && !(buttons & 1)) { sb_grab = -1; dirty |= D_VIEW; }
-            if (clicked & 1) click();
+            // drag over page text selects it; a plain click clears the selection
+            static int dragging;
+            if (!(was & 1) && (buttons & 1)) dragging = 0;
+            if ((buttons & 1) && sb_grab < 0 && !popover && !menu_open && press_x < SB_X &&
+                press_y >= BAR_H && press_y < BAR_H + VIEW_H) {
+                if (!dragging && (abs(mx - press_x) > 7 || abs(my - press_y) > 8)) {
+                    sel.a = sel_at(press_x, press_y, &sel.ac);
+                    if (sel.a >= 0) { dragging = 1; sel.items = TAB.page.items; sel.b = sel.a; sel.bc = sel.ac; sel.on = 1; }
+                }
+                if (dragging) {
+                    int ch = 0, at = sel_at(mx, my, &ch);
+                    if (at >= 0 && (at != sel.b || ch != sel.bc)) { sel.b = at; sel.bc = ch; }
+                    dirty |= D_VIEW;
+                }
+            }
+            if (clicked & 1) {
+                if (dragging) dragging = 0;
+                else {
+                    if (sel.on && !menu_open && my >= BAR_H && !(vk_open && my >= VK_Y)) { sel.on = 0; dirty |= D_VIEW; }
+                    click();
+                }
+            }
             if ((clicked & 2) && esp_timer_get_time() - right_down >= 30000) {   // never an automatic Back
                 if (popover) show_popover(0);
                 else open_menu();
@@ -2235,6 +2473,34 @@ static void browser_loop(void) {
         if (moved) move_pointer();          // once, after the queue is drained; later flushes include it
         if (moved) update_hover();
         audio_tick();
+        // Arabic keyboard: Alt+Shift together, or Scroll Lock
+        static int chord_was, scroll_was;
+        int chord = 0, lock = 0;
+        for (int i = 0; i < 2; i++) {
+            chord |= (ps2_ports[i].mods & (PS2_MOD_ALT | PS2_MOD_SHIFT)) == (PS2_MOD_ALT | PS2_MOD_SHIFT);
+            lock |= ps2_ports[i].locks & PS2_LED_SCROLL;
+        }
+        if ((chord && !chord_was) || lock != scroll_was) {
+            ar_mode = !ar_mode;
+            note(ar_mode ? "Keyboard: Arabic" : "Keyboard: English");
+            if (vk_open) dirty |= D_VIEW;
+        }
+        chord_was = chord;
+        scroll_was = lock;
+        // spectrum strip: 20 frames a second, only its own rows are sent to the panel
+        static int64_t spec_at;
+        if (esp_timer_get_time() >= spec_at) {
+            spec_at = esp_timer_get_time() + 50000;
+            au_status_t au;
+            audio_status(&au);
+            int want = (au.state == AU_PLAYING || au.state == AU_PAUSED) && !popover;
+            if (want != spec_on) { spec_on = want; clamp_scroll(); dirty |= D_VIEW; }
+            if (spec_on && !menu_open && !lcd_blanked()) {
+                spectrum_draw(BAR_H + VIEW_H);
+                lcd_flush_rect(0, BAR_H + VIEW_H, LCD_W, SPEC_H);
+                lcd_clip(0, LCD_H);
+            }
+        }
         static int64_t diag_at;
         if (popover && esp_timer_get_time() >= diag_at) { diag_at = esp_timer_get_time() + 300000; dirty |= D_VIEW; }
         if (have_mouse != ps2_has(PS2_MOUSE)) { have_mouse = !have_mouse; move_pointer(); }

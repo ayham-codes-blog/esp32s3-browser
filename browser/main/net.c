@@ -484,7 +484,7 @@ static int save_image(const char *url, net_resp_t *r) {
 }
 
 int net_fetch_raw(const char *url, const char *post_body, net_resp_t *r) {
-    return request(url, post_body, r, 0, MAX_DOWNLOAD);
+    return request(url, post_body, r, 0, strstr(url, "://a.4cdn.org/") ? 2 * 1024 * 1024 : MAX_DOWNLOAD);
 }
 
 // ---------- blocked search engines ----------

@@ -13,6 +13,7 @@ dl_stream_t *dl_open(const char *url, const char *referer, const volatile bool *
 // >0 bytes, 0 = complete, -1 = failed or cancelled. Resumes dropped connections with Range.
 // Ask the server for inline song titles; call before the first dl_read. 0 = none.
 dl_stream_t *dl_open_icy(const char *url, const volatile bool *cancel, char *err, size_t n);
+const char *dl_trace(void);                       // hosts and status codes of the last transfers
 int     dl_metaint(const dl_stream_t *s);
 int     dl_read(dl_stream_t *s, void *buf, int len);
 int64_t dl_length(const dl_stream_t *s);          // -1 if the server did not say

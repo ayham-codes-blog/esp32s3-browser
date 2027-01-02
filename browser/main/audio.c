@@ -41,6 +41,7 @@ static volatile bool quit, eof, paused;
 static au_status_t st = { .volume = 60 };
 static uint8_t *in, *pcm;
 static uint32_t *sizes;
+static int16_t snap[256];
 static uint64_t frames_out, pos;      // pos = bytes taken from the ring
 
 static void fail(const char *msg) {
@@ -114,6 +115,8 @@ static void output(const int16_t *s, int frames, int ch, int rate) {
             out[2 * i]     = (int16_t)(s[i * ch] * gain / 10000);
             out[2 * i + 1] = (int16_t)(s[i * ch + (ch > 1)] * gain / 10000);
         }
+        for (int i = 0, take_n = n < 256 ? n : 256; i < take_n; i++) snap[i] = (int16_t)((out[2 * i] + out[2 * i + 1]) / 2);
+        st.channels = ch;
         size_t wr;
         esp_err_t e = i2s_channel_write(tx, out, n * 4, &wr, pdMS_TO_TICKS(500));
         if (e != ESP_OK) { char m[40]; snprintf(m, sizeof(m), "I2S write: %s", esp_err_to_name(e)); fail(m); quit = true; return; }
@@ -134,6 +137,7 @@ static int aac_frame(uint8_t *data, int len) {
         esp_audio_dec_out_frame_t out = { .buffer = pcm, .len = PCM_MAX };
         esp_audio_dec_info_t info = { 0 };
         if (esp_aac_dec_decode(aac, &raw, &out, &info) != ESP_AUDIO_ERR_OK) return 0;
+        if (info.bitrate) st.kbps = (int)(info.bitrate / 1000);
         if (out.decoded_size && info.channel)
             output((int16_t *)pcm, out.decoded_size / 2 / info.channel, info.channel, info.sample_rate);
         if (!raw.consumed) break;
@@ -144,6 +148,7 @@ static int aac_frame(uint8_t *data, int len) {
 }
 
 static int aac_open(void) {
+    strcpy(st.codec, "AAC");
     esp_aac_dec_cfg_t cfg = ESP_AAC_DEC_CONFIG_DEFAULT();   // ADTS input, LC only
     return esp_aac_dec_open(&cfg, sizeof(cfg), &aac) == ESP_AUDIO_ERR_OK;
 }
@@ -321,6 +326,8 @@ static void play_wav(void) {
         } else if (!memcmp(h, "data", 4)) {
             if (ch < 1 || ch > 2 || rate < 8000 || (bits != 8 && bits != 16)) break;
             int frame = ch * bits / 8;
+            strcpy(st.codec, "WAV");
+            st.kbps = rate * frame * 8 / 1000;
             size_t got;
             while (n && (got = take(in, n > 4096 ? 4096 : n)) > 0) {
                 int16_t *s = (int16_t *)in;
@@ -357,7 +364,7 @@ static void play_frames(int have, bool adts) {
             mp3dec_frame_info_t info;
             int n = mp3dec_decode_frame(&mp3, in, have, (int16_t *)pcm, &info);
             used = info.frame_bytes;
-            if (n) output((int16_t *)pcm, n, info.channels, info.hz);
+            if (n) { strcpy(st.codec, "MP3"); st.kbps = info.bitrate_kbps; output((int16_t *)pcm, n, info.channels, info.hz); }
             if (!used) break;
         }
         have -= used;
@@ -411,7 +418,9 @@ static void run(void *arg) {
         pos = frames_out = 0;
         st.seconds = 0;
         st.state = AU_BUFFERING;
-        st.info[0] = st.song[0] = 0;
+        st.info[0] = st.song[0] = st.codec[0] = 0;
+        st.kbps = 0;
+        memset(snap, 0, sizeof(snap));
         snprintf(st.title, sizeof(st.title), "%s", cur.title);
         if (!strcmp(cur.src, "tone:")) { tone(); if (st.state != AU_ERROR) st.state = AU_STOPPED; continue; }
         if (xTaskCreate(reader, "au_read", 10240, NULL, 5, NULL) != pdPASS) { fail("out of memory"); continue; }
@@ -444,6 +453,7 @@ void audio_test_tone(void) { request("tone:", "Test tone", NULL); }
 void audio_pause_toggle(void) { paused = !paused; }
 void audio_set_volume(int v) { st.volume = v < 0 ? 0 : v > 100 ? 100 : v; }
 void audio_status(au_status_t *out) { *out = st; }
+void audio_snapshot(int16_t *out) { memcpy(out, snap, sizeof(snap)); }
 
 void audio_init(void) {
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);

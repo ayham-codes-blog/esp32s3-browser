@@ -743,7 +743,7 @@ static const char *start_tag(ctx_t *c, const char *tag, const char *a, const cha
             if (c->glue) room -= 16;                            // leave space for its checkbox
             if (room > IMG_MAX_W) room = IMG_MAX_W;
             if (attr(a, ae, "data-w", num, sizeof(num)) && atoi(num) > 0 && atoi(num) < room) room = atoi(num);
-            if (c->img && c->images < SHOTS) {
+            if (c->img && c->images < 40) {
                 int counted = 0;
                 for (int pass = 0; pass < 2 && !px; pass++) {
                     if (!attr(a, ae, pass ? "data-fallback" : "src", v, sizeof(v)) || !v[0] ||

@@ -50,7 +50,66 @@ static void picture(char *o, const char *board, const cJSON *post, char *full, c
     add(o, "&amp;t=%s'><img src='%s' alt='image'></a><br>", enc, thumb);
 }
 
+static void *alloc_ps(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
+
+// 4chan.org itself: every board, grouped
+static int boards(const char *url, net_resp_t *r) {
+    static const struct { const char *name, *list; } G[] = {
+        { "Japanese Culture", " a c w m cgl cm f n jp vt " }, { "Video Games", " v vg vm vmg vp vr vrpg vst " },
+        { "Interests", " co g tv k o an tg sp xs pw xqa his int out toy sci " },
+        { "Creative", " i po p ck ic wg lit mu fa 3 gd diy wsg qst " },
+        { "Other", " biz trv fit x adv lgbt mlp news wsr vip " },
+        { "Adult", " s hc hm h e u d y t hr gif aco r b r9k pol bant soc s4s " } };
+    char *orig = heap_caps_malloc(URL_MAX, MALLOC_CAP_SPIRAM), *o = heap_caps_malloc(OUT_MAX, MALLOC_CAP_SPIRAM);
+    if (!orig || !o) { free(orig); free(o); return 0; }
+    snprintf(orig, URL_MAX, "%s", url);
+    o[0] = 0;
+    add(o, "<title>4chan</title><h3>4chan boards</h3>");
+    net_identity = 1;
+    int ok = net_fetch_raw("https://a.4cdn.org/boards.json", NULL, r);
+    net_identity = 0;
+    cJSON *j = NULL, *it;
+    if (!ok) add(o, "<p>%s</p>", r->error);
+    else {
+        if (r->status == 200) j = cJSON_Parse(r->body);
+        if (!j) add(o, "<p>HTTP %d</p>", r->status);
+        free(r->body);
+    }
+    for (int g = 0; j && g < 6; g++) {
+        add(o, "<p><b>%s</b></p><p>", G[g].name);
+        cJSON_ArrayForEach(it, cJSON_GetObjectItem(j, "boards")) {
+            char key[16];
+            snprintf(key, sizeof(key), " %.10s ", str(it, "board"));
+            int in = strstr(G[g].list, key) != NULL;
+            if (g == 4 && !in) {                        // anything new lands in Other
+                in = 1;
+                for (int k = 0; k < 6; k++) if (strstr(G[k].list, key)) in = 0;
+            }
+            if (in) add(o, "<a href='https://boards.4chan.org/%s/'>/%s/ - %s</a><br>", str(it, "board"), str(it, "board"), str(it, "title"));
+        }
+        add(o, "</p>");
+    }
+    cJSON_Delete(j);
+    memset(r, 0, sizeof(*r));
+    snprintf(r->url, sizeof(r->url), "%s", orig);
+    snprintf(r->type, sizeof(r->type), "text/html");
+    r->status = 200;
+    r->body = o;
+    r->len = strlen(o);
+    free(orig);
+    return 1;
+}
+
 int chan_fetch(const char *url, net_resp_t *r) {
+    cJSON_Hooks hooks = { .malloc_fn = alloc_ps, .free_fn = free };
+    const char *h = strstr(url, "://");
+    if (h) {
+        h += 3;
+        if (!strncmp(h, "www.", 4)) h += 4;
+        if (!strncmp(h, "4chan.org", 9) && (!h[9] || !strcmp(h + 9, "/")) ) { cJSON_InitHooks(&hooks); return boards(url, r); }
+        if ((!strncmp(h, "boards.4chan.org", 16) && (!h[16] || !strcmp(h + 16, "/")))) { cJSON_InitHooks(&hooks); return boards(url, r); }
+    }
+    cJSON_InitHooks(&hooks);
     const char *p = strstr(url, "://boards.4chan.org/");
     if (!p) p = strstr(url, "://boards.4channel.org/");
     if (!p) return 0;

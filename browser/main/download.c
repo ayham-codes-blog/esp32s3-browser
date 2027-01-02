@@ -22,6 +22,10 @@ struct dl_stream {
     int64_t pos, total;
     int resumes, ranged, metaint;
     char type[48];
+    char *url, *location;                          // current address and the last Location header
+    const char *referer;
+    int icy, timeout;
+    const volatile bool *stop_ref;
 };
 
 static esp_err_t on_event(esp_http_client_event_t *e) {
@@ -30,67 +34,95 @@ static esp_err_t on_event(esp_http_client_event_t *e) {
         snprintf(s->type, sizeof(s->type), "%s", e->header_value);
     if (e->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(e->header_key, "icy-metaint"))
         s->metaint = atoi(e->header_value);
+    if (e->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(e->header_key, "Location"))
+        snprintf(s->location, DL_URL_MAX, "%s", e->header_value);
     return ESP_OK;
 }
 const char *dl_type(const dl_stream_t *s) { return s->type[0] ? s->type : "unknown type"; }
 
-// (Re)opens at s->pos. The client keeps its URL, so a resume goes to the redirected address.
+static char trace[900];
+const char *dl_trace(void) { return trace; }
+static void logf_(const char *url, int status, const char *more) {
+    const char *h = strstr(url, "://");
+    size_t n = strlen(trace);
+    if (n > sizeof(trace) - 120) n = 0;                 // start over when full
+    snprintf(trace + n, sizeof(trace) - n, "<li>%.60s : %d %.40s", h ? h + 3 : url, status, more);
+    for (char *p = trace + n + 4; *p; p++) if (*p == '<' || *p == '&') *p = '_';
+}
+
+// A fresh client per hop: redirects to another host or scheme cannot inherit anything
+static int connect_once(dl_stream_t *s, char *err, size_t n) {
+    if (s->c) esp_http_client_cleanup(s->c);
+    esp_http_client_config_t cfg = { .url = s->url, .timeout_ms = s->timeout, .buffer_size = 8192, .buffer_size_tx = 6144,
+        .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true, .user_agent = UA,
+        .event_handler = on_event, .user_data = s };
+    s->c = esp_http_client_init(&cfg);
+    if (!s->c) { snprintf(err, n, "bad URL"); return -1; }
+    esp_http_client_set_header(s->c, "Accept-Encoding", "identity");
+    esp_http_client_set_header(s->c, "Accept", "*/*");
+    if (s->referer && *s->referer) esp_http_client_set_header(s->c, "Referer", s->referer);
+    if (s->icy) esp_http_client_set_header(s->c, "Icy-MetaData", "1");
+    if (s->pos || s->ranged) {
+        char range[40];
+        snprintf(range, sizeof(range), "bytes=%lld-", (long long)s->pos);
+        esp_http_client_set_header(s->c, "Range", range);
+    }
+    s->metaint = 0;
+    s->type[0] = s->location[0] = 0;
+    esp_err_t e = esp_http_client_open(s->c, 0);
+    if (e != ESP_OK) { snprintf(err, n, "connect: %s", esp_err_to_name(e)); logf_(s->url, 0, err); return -1; }
+    int64_t len = esp_http_client_fetch_headers(s->c);
+    if (len < 0) { snprintf(err, n, "no response"); logf_(s->url, 0, err); return -1; }
+    int st = esp_http_client_get_status_code(s->c);
+    logf_(s->url, st, s->type);
+    if (st == 200 || st == 206) { if (!s->pos) s->total = len > 0 ? len : -1; }
+    return st;
+}
+
+// (Re)opens at s->pos, following up to 6 redirects
 static int reopen(dl_stream_t *s, char *err, size_t n) {
-    for (int hop = 0; hop < 10 && !*s->cancel; hop++) {
-        esp_http_client_close(s->c);
-        s->metaint = 0;
-        if (s->pos) {
-            char range[40];
-            snprintf(range, sizeof(range), "bytes=%lld-", (long long)s->pos);
-            esp_http_client_set_header(s->c, "Range", range);
-        }
-        esp_err_t e = esp_http_client_open(s->c, 0);
-        if (e != ESP_OK) { snprintf(err, n, "connect: %s", esp_err_to_name(e)); return 0; }
-        int64_t len = esp_http_client_fetch_headers(s->c);
-        if (len < 0) { snprintf(err, n, "no response"); return 0; }
-        int st = esp_http_client_get_status_code(s->c);
+    for (int hop = 0; hop <= 6 && !*s->stop_ref; ) {
+        int st = connect_once(s, err, n);
+        if (st < 0) return 0;
         if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) {
-            if (esp_http_client_set_redirection(s->c) != ESP_OK) { snprintf(err, n, "bad redirect"); return 0; }
+            const char *to = s->location;
+            if (!*to) { snprintf(err, n, "HTTP %d without Location", st); return 0; }
+            if (!strncmp(to, "http", 4)) snprintf(s->url, DL_URL_MAX, "%s", to);
+            else {                                       // "//host/path" or "/path" or "file"
+                char *old = strdup(s->url), *host = old ? strstr(old, "://") : NULL;
+                if (!host) { free(old); snprintf(err, n, "bad redirect"); return 0; }
+                if (to[0] == '/' && to[1] == '/') host[1] = 0;
+                else if (to[0] == '/') { char *p = strchr(host + 3, '/'); if (p) *p = 0; }
+                else { old[strcspn(old, "?")] = 0; char *p = strrchr(host + 3, '/'); if (p) p[1] = 0; }
+                snprintf(s->url, DL_URL_MAX, "%s%s", old, to);
+                free(old);
+            }
+            hop++;
             continue;
         }
-        if (st == 403 && !s->pos && !s->ranged) {          // some media hosts insist on a Range
-            s->ranged = 1;
-            esp_http_client_set_header(s->c, "Range", "bytes=0-");
-            continue;
-        }
+        if (st == 403 && !s->pos && !s->ranged) { s->ranged = 1; continue; }
         if (st != (s->pos ? 206 : 200) && !(s->ranged && st == 206)) {
             snprintf(err, n, st == 403 || st == 410 ? "refused (HTTP %d)" : "HTTP %d", st);
             return 0;
         }
-        if (!s->pos) s->total = len > 0 ? len : -1;
         return 1;
     }
-    snprintf(err, n, *s->cancel ? "cancelled" : "too many redirects");
+    snprintf(err, n, *s->stop_ref ? "cancelled" : "too many redirects");
     return 0;
 }
 
 static dl_stream_t *open_stream(const char *url, const char *referer, int icy, const volatile bool *cancel, char *err, size_t n) {
     dl_stream_t *s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_SPIRAM);
-    if (!s) { snprintf(err, n, "out of memory"); return NULL; }
-    s->cancel = cancel;
+    if (s) s->url = heap_caps_malloc(DL_URL_MAX * 2, MALLOC_CAP_SPIRAM);
+    if (!s || !s->url) { snprintf(err, n, "out of memory"); free(s); return NULL; }
+    s->location = s->url + DL_URL_MAX;
+    snprintf(s->url, DL_URL_MAX, "%s", url);
+    s->referer = referer;
+    s->icy = icy;
+    s->cancel = s->stop_ref = cancel;
     s->total = -1;
-    esp_http_client_config_t cfg = {
-        .url = url,
-        // a resolver converts before it answers
-        .timeout_ms = strstr(url, "/download?id=") ? 120000 : 8000,
-        .buffer_size = 4096,
-        .buffer_size_tx = 6144,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .disable_auto_redirect = true,
-        .user_agent = UA,
-        .event_handler = on_event,
-        .user_data = s,
-    };
-    s->c = esp_http_client_init(&cfg);
-    if (!s->c) { snprintf(err, n, "bad URL"); free(s); return NULL; }
-    esp_http_client_set_header(s->c, "Accept-Encoding", "identity");
-    if (referer && *referer) esp_http_client_set_header(s->c, "Referer", referer);
-    if (icy) esp_http_client_set_header(s->c, "Icy-MetaData", "1");
+    // a resolver converts before it answers
+    s->timeout = strstr(url, "/download?id=") ? 120000 : 8000;
     if (!reopen(s, err, n)) { dl_close(s); return NULL; }
     return s;
 }
@@ -124,7 +156,8 @@ int64_t dl_length(const dl_stream_t *s) { return s->total; }
 
 void dl_close(dl_stream_t *s) {
     if (!s) return;
-    esp_http_client_cleanup(s->c);
+    if (s->c) esp_http_client_cleanup(s->c);
+    free(s->url);
     free(s);
 }
 
